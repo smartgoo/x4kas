@@ -15,13 +15,12 @@ use tokio::sync::RwLock;
 
 use x4kas_core::app::App;
 use x4kas_core::controller::RemoteTarget;
-use x4kas_core::format::{
-    format_sompi_exact, format_usd_exact, parse_kas_to_sompi, parse_usd, sompi_to_usd, usd_to_sompi,
-};
+use x4kas_core::format::{format_sompi_exact, format_usd_exact, sompi_to_usd};
 use x4kas_core::wallet::{
-    AccountView, Chain, CoinControl, CreateWallet, GAP_LIMIT, LabelKind, OpenWalletView, Outpoint,
-    PaymentUri, PskbDone, PskbSummary, QrMatrix, Secret, SendDraft, SendPreview, SendTarget,
-    UtxoRow, WalletRegistry, address_groups, generate_mnemonic, validate_mnemonic,
+    AccountView, AmountUnit, Chain, CoinControl, CreateWallet, GAP_LIMIT, LabelKind,
+    OpenWalletView, Outpoint, PaymentUri, PskbDone, PskbSummary, QrMatrix, Secret, SendDraft,
+    SendPreview, SendTarget, UtxoRow, WalletRegistry, address_groups, check_positions,
+    generate_mnemonic, parse_send_amount, validate_mnemonic,
 };
 
 #[derive(Subcommand, Debug, Clone)]
@@ -640,24 +639,6 @@ fn ask_words_back(phrase: &str) -> Result<()> {
     Ok(())
 }
 
-/// Three distinct word positions to ask back, in order.
-fn check_positions(words: usize) -> Vec<usize> {
-    use std::hash::{BuildHasher, RandomState};
-    // RandomState is seeded from the OS: enough to pick which words to ask.
-    let seed = RandomState::new();
-    let mut picked: Vec<usize> = Vec::new();
-    let mut n = 0u64;
-    while picked.len() < 3.min(words) {
-        let p = (seed.hash_one(n) % words as u64) as usize;
-        if !picked.contains(&p) {
-            picked.push(p);
-        }
-        n += 1;
-    }
-    picked.sort_unstable();
-    picked
-}
-
 /// Clear the words off a terminal (the screen and its scrollback).
 fn clear_terminal() {
     eprint!("\x1b[2J\x1b[3J\x1b[H");
@@ -697,11 +678,7 @@ fn confirm_on_tty(question: &str) -> Result<bool> {
 }
 
 fn parse_amount(s: &str) -> Result<u64> {
-    let sompi = parse_kas_to_sompi(s).ok_or_else(|| anyhow!("`{s}` isn't a KAS amount"))?;
-    u64::try_from(sompi)
-        .ok()
-        .filter(|v| *v > 0)
-        .ok_or_else(|| anyhow!("`{s}`: the amount must be positive"))
+    parse_send_amount(s, AmountUnit::Kas)
 }
 
 fn parse_outpoints(list: &[String]) -> Result<Vec<Outpoint>> {
@@ -1508,13 +1485,10 @@ fn amount_arg(text: &str, price: Option<f64>) -> Result<u64> {
     match price {
         None => parse_amount(text),
         Some(p) => {
-            let usd = parse_usd(text).ok_or_else(|| {
-                anyhow!("`{text}` isn't a positive USD amount (digits and a point, e.g. 12.50)")
-            })?;
-            let sompi = usd_to_sompi(usd, p)
-                .ok_or_else(|| anyhow!("`{text}`: the amount must be positive"))?;
+            let sompi = parse_send_amount(text, AmountUnit::Usd(Some(p)))?;
             eprintln!(
-                "${usd} is {} KAS at {} per KAS",
+                "{} USD is {} KAS at {} per KAS",
+                text.trim().trim_start_matches('$'),
                 kas(sompi),
                 format_usd_exact(p)
             );
@@ -1841,12 +1815,14 @@ fn print_bundle_summary(s: &PskbSummary) {
             if o.own {
                 eprintln!(
                     "change    {} | {} KAS (this account)",
-                    o.address,
+                    o.shown(),
                     kas(o.amount)
                 );
             } else {
-                eprintln!("PAYS      {} | {} KAS", o.address, kas(o.amount));
-                eprintln!("check     {}", address_groups(&o.address, 4).join(" "));
+                eprintln!("PAYS      {} | {} KAS", o.shown(), kas(o.amount));
+                if let Some(address) = &o.address {
+                    eprintln!("check     {}", address_groups(address, 4).join(" "));
+                }
             }
         }
     }

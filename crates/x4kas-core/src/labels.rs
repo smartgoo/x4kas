@@ -112,9 +112,7 @@ impl LabelSettings {
     }
 
     pub fn save(&self) -> Result<()> {
-        std::fs::create_dir_all(labels_dir())?;
-        std::fs::write(Self::path(), toml::to_string_pretty(self)?)?;
-        Ok(())
+        save_label_file(&Self::path(), toml::to_string_pretty(self)?.as_bytes())
     }
 
     pub fn any_enabled(&self) -> bool {
@@ -173,9 +171,7 @@ impl OnlineCache {
     }
 
     pub fn save(&self) -> Result<()> {
-        std::fs::create_dir_all(labels_dir())?;
-        std::fs::write(Self::path(), serde_json::to_string(self)?)?;
-        Ok(())
+        save_label_file(&Self::path(), serde_json::to_string(self)?.as_bytes())
     }
 
     fn key(source: LabelSource, address: &str) -> String {
@@ -254,15 +250,40 @@ impl UserLabels {
         Ok(toml::from_str(&std::fs::read_to_string(&path)?)?)
     }
 
-    pub fn save(&self) -> Result<()> {
-        std::fs::create_dir_all(labels_dir())?;
-        std::fs::write(Self::path(), toml::to_string_pretty(self)?)?;
-        Ok(())
+    /// Set (or with `None`, remove) the label for `address` in the file as it is now,
+    /// under its lock, so a label another process (the CLI, the GUI) saved since this one
+    /// loaded is kept. Blocking: the lock may be waited for (`config::LOCK_WAIT`). The
+    /// labels saved.
+    pub fn update_file(address: &str, name: Option<&str>) -> Result<Self> {
+        let address = address.trim().to_string();
+        let name = name
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string);
+        config::update_toml_file(&Self::path(), |text| {
+            let mut labels: Self = toml::from_str(text)?;
+            match name {
+                Some(name) => labels.labels.insert(address, name),
+                None => labels.labels.remove(&address),
+            };
+            let out = toml::to_string_pretty(&labels)?;
+            Ok((labels, out))
+        })
     }
 }
 
 pub fn labels_dir() -> PathBuf {
     config::data_dir().join("labels")
+}
+
+/// Write a file of the labels folder under a lock beside it (`<file>.lock`), replacing
+/// it by a rename (`config::replace_file`): never through a symlink planted at its
+/// name, and never two processes at once.
+fn save_label_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    std::fs::create_dir_all(labels_dir())?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let _lock = config::lock_exclusive(&path.with_file_name(format!("{name}.lock")))?;
+    config::replace_file(path, &path.with_file_name(format!("{name}.tmp")), bytes)
 }
 
 fn kaspa_org_cache_path() -> PathBuf {
@@ -424,23 +445,18 @@ impl LabelBook {
         hits
     }
 
-    /// Set (or with `None`, remove) the user's label for `address`; saved to disk.
+    /// Set (or with `None`, remove) the user's label for `address`; saved to disk
+    /// (`UserLabels::update_file`, blocking).
     pub fn set_user(&mut self, address: &str, name: Option<&str>) -> Result<()> {
-        let address = address.trim();
-        match name.map(str::trim).filter(|n| !n.is_empty()) {
-            Some(name) => {
-                self.user
-                    .labels
-                    .insert(address.to_string(), name.to_string());
-            }
-            None => {
-                self.user.labels.remove(address);
-            }
-        }
-        self.user.save()?;
+        self.set_user_labels(UserLabels::update_file(address, name)?);
+        Ok(())
+    }
+
+    /// Take the user's labels as saved (`UserLabels::update_file`).
+    pub fn set_user_labels(&mut self, user: UserLabels) {
+        self.user = user;
         // Rebuild so a removed user label falls back to the public one.
         self.rebuild();
-        Ok(())
     }
 
     /// Add a locally derived label (the weakest source). Returns whether the label
@@ -613,8 +629,9 @@ pub async fn fetch_kaspa_org_names() -> Result<Vec<AddressName>> {
         .json()
         .await
         .context("kaspa.org names")?;
-    std::fs::create_dir_all(labels_dir())?;
-    std::fs::write(kaspa_org_cache_path(), serde_json::to_string(&list)?)?;
+    let text = serde_json::to_string(&list)?;
+    tokio::task::spawn_blocking(move || save_label_file(&kaspa_org_cache_path(), text.as_bytes()))
+        .await??;
     Ok(list)
 }
 
@@ -690,7 +707,10 @@ pub async fn lookup_online(settings: &LabelSettings, address: &str) -> Result<Ve
         }
     }
 
-    if let Err(e) = cache.save() {
+    let saved = tokio::task::spawn_blocking(move || cache.save())
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
+    if let Err(e) = saved {
         tracing::warn!("couldn't save the online label cache: {e:#}");
     }
     Ok(learned)

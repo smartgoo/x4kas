@@ -15,12 +15,22 @@ use kaspa_wallet_pskt::prelude::{Inner, PSKT, Signer};
 /// One output of a bundle's transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PskbOutput {
-    /// The address, or `(non-standard script)`.
-    pub address: String,
+    /// The address, `None` for a script that isn't a standard address.
+    pub address: Option<String>,
     pub amount: u64,
     /// Whether it pays an address of the account the bundle was read for.
     pub own: bool,
 }
+
+impl PskbOutput {
+    /// What the output pays, for display: the address, or a placeholder.
+    pub fn shown(&self) -> &str {
+        self.address.as_deref().unwrap_or(NON_STANDARD)
+    }
+}
+
+/// How an output without a standard address shows.
+pub const NON_STANDARD: &str = "(non-standard script)";
 
 /// One transaction of a bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -30,6 +40,13 @@ pub struct PskbTransaction {
     pub input_total: u64,
     pub outputs: Vec<PskbOutput>,
     pub fee: u64,
+}
+
+impl PskbTransaction {
+    /// The outputs paying outside the account.
+    pub fn external_outputs(&self) -> impl Iterator<Item = &PskbOutput> {
+        self.outputs.iter().filter(|o| !o.own)
+    }
 }
 
 /// What a bundle does, every transaction and every output of each.
@@ -53,10 +70,7 @@ impl PskbSummary {
     /// The outputs paying outside the account, every transaction's: where the bundle
     /// sends money.
     pub fn external_outputs(&self) -> impl Iterator<Item = &PskbOutput> {
-        self.transactions
-            .iter()
-            .flat_map(|t| &t.outputs)
-            .filter(|o| !o.own)
+        self.transactions.iter().flat_map(|t| t.external_outputs())
     }
 
     /// Why the account mustn't sign the bundle, if it mustn't: a transaction before the
@@ -71,13 +85,13 @@ impl PskbSummary {
         }
         let last = self.transactions.len().saturating_sub(1);
         for (i, t) in self.transactions.iter().enumerate().take(last) {
-            if let Some(o) = t.outputs.iter().find(|o| !o.own) {
+            if let Some(o) = t.external_outputs().next() {
                 return Some(format!(
                     "transaction {} of {} pays {} outside the account; a batch's earlier \
                      transactions only pay the account itself",
                     i + 1,
                     self.transactions.len(),
-                    o.address
+                    o.shown()
                 ));
             }
         }
@@ -153,9 +167,9 @@ pub fn summarize(
             ) {
                 Ok(a) => {
                     let is_own = own(&a);
-                    (a.to_string(), is_own)
+                    (Some(a.to_string()), is_own)
                 }
-                Err(_) => ("(non-standard script)".into(), false),
+                Err(_) => (None, false),
             };
             t.outputs.push(PskbOutput {
                 address,

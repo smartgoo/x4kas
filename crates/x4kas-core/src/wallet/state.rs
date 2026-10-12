@@ -470,6 +470,32 @@ pub struct FeeRates {
     pub priority: f64,
 }
 
+/// The `WalletsState::busy` key of an operation on no wallet in particular.
+pub const NO_FILE: &str = "";
+
+/// Run `operation` with `what` shown as the wallet's operation in progress
+/// (`WalletsState::busy`, under `file` or [`NO_FILE`]), cleared when it ends.
+pub(crate) async fn while_busy<T>(
+    app: &tokio::sync::RwLock<crate::app::App>,
+    file: &str,
+    what: &str,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
+    set_busy(app, file, Some(what)).await;
+    let result = operation.await;
+    set_busy(app, file, None).await;
+    result
+}
+
+async fn set_busy(app: &tokio::sync::RwLock<crate::app::App>, file: &str, what: Option<&str>) {
+    let mut app = app.write().await;
+    match what {
+        Some(w) => app.wallets.busy.insert(file.to_string(), w.to_string()),
+        None => app.wallets.busy.remove(file),
+    };
+    app.mark_dirty();
+}
+
 /// Everything the frontends show of the wallets (`App.wallets`).
 #[derive(Debug, Clone, Default)]
 pub struct WalletsState {

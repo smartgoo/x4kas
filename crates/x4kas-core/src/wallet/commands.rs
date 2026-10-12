@@ -284,6 +284,126 @@ impl WalletCommand {
     }
 }
 
+/// What a request that panicked leaves to undo in `App.wallets`, taken from the
+/// command before it runs ([`WalletCommand::panic_cleanup`]): the answer the frontend
+/// waits for, so it never looks in progress for good.
+#[derive(Clone)]
+pub struct PanicCleanup {
+    kind: &'static str,
+    file: Option<String>,
+    answer: Awaited,
+}
+
+/// The answer a request's frontend waits for.
+#[derive(Clone)]
+enum Awaited {
+    /// Nothing but the busy mark and the error line.
+    Nothing,
+    Send,
+    Estimate,
+    SpeedUp,
+    Discovery(u64),
+    Reveal(u64),
+    SignedMessage {
+        request: u64,
+        address: String,
+    },
+    Pskb(u64),
+}
+
+impl WalletCommand {
+    pub fn panic_cleanup(&self) -> PanicCleanup {
+        let answer = match self {
+            WalletCommand::Send { .. } => Awaited::Send,
+            WalletCommand::Estimate { .. } => Awaited::Estimate,
+            WalletCommand::SpeedUp { .. } => Awaited::SpeedUp,
+            WalletCommand::Discover { request, .. } => Awaited::Discovery(*request),
+            WalletCommand::RevealSecret { request, .. } => Awaited::Reveal(*request),
+            WalletCommand::SignMessage {
+                request, address, ..
+            } => Awaited::SignedMessage {
+                request: *request,
+                address: address.clone(),
+            },
+            WalletCommand::PskbCreate { request, .. }
+            | WalletCommand::PskbRead { request, .. }
+            | WalletCommand::PskbSign { request, .. }
+            | WalletCommand::PskbBroadcast { request, .. } => Awaited::Pskb(*request),
+            _ => Awaited::Nothing,
+        };
+        PanicCleanup {
+            kind: self.kind(),
+            file: self.file().map(str::to_string),
+            answer,
+        }
+    }
+}
+
+impl PanicCleanup {
+    /// The command's name, for the log.
+    pub fn kind(&self) -> &'static str {
+        self.kind
+    }
+
+    /// Answer the request as failed. Only its own wallet is touched: another wallet's
+    /// send may be submitting, and calling it failed could have it sent twice.
+    pub fn apply(&self, w: &mut WalletsState) {
+        const FAILED: &str = "the request failed unexpectedly; see the log";
+        let kind = self.kind;
+        w.error = Some(format!(
+            "The wallet request ({kind}) failed unexpectedly; see the log"
+        ));
+        let key = self.file.as_deref().unwrap_or(NO_FILE);
+        w.busy.remove(key);
+        match &self.answer {
+            Awaited::Nothing => {}
+            Awaited::Send => {
+                if let Some(status @ SendStatus::Sending { .. }) = w.send.get_mut(key) {
+                    *status = SendStatus::Failed(
+                        "the request failed unexpectedly: check the history before sending again"
+                            .into(),
+                    );
+                }
+            }
+            Awaited::Estimate => {
+                if let Some(status @ SendStatus::Estimating) = w.send.get_mut(key) {
+                    *status = SendStatus::EstimateFailed(FAILED.into());
+                }
+            }
+            Awaited::SpeedUp => {
+                if let Some(s) = w.speed_up.as_mut()
+                    && Some(&s.file) == self.file.as_ref()
+                {
+                    s.busy = false;
+                    s.error = Some("the request failed unexpectedly: check the history".into());
+                }
+            }
+            Awaited::Discovery(request) => {
+                w.discovery = Some(DiscoveryResult {
+                    request: *request,
+                    last_account_index: None,
+                    searched: None,
+                    error: Some(FAILED.into()),
+                })
+            }
+            Awaited::Reveal(request) => w.reveal_error = Some((*request, FAILED.into())),
+            Awaited::SignedMessage { request, address } => {
+                w.signed_message = Some(SignedMessage {
+                    request: *request,
+                    address: address.clone(),
+                    result: Err(FAILED.into()),
+                })
+            }
+            Awaited::Pskb(request) => {
+                w.pskb = Some(PskbOutcome {
+                    request: *request,
+                    result: Err(FAILED.into()),
+                })
+            }
+        }
+    }
+}
+
 /// Only the command's name: its fields hold secrets, addresses and outpoints.
 impl std::fmt::Debug for WalletCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -370,15 +490,6 @@ async fn done(app: &Arc<RwLock<App>>, notice: impl Into<String>) {
     app.mark_dirty();
 }
 
-async fn busy(app: &Arc<RwLock<App>>, file: &str, what: Option<&str>) {
-    let mut app = app.write().await;
-    match what {
-        Some(w) => app.wallets.busy.insert(file.to_string(), w.to_string()),
-        None => app.wallets.busy.remove(file),
-    };
-    app.mark_dirty();
-}
-
 async fn pskb_outcome(app: &Arc<RwLock<App>>, request: u64, result: anyhow::Result<PskbDone>) {
     if let Err(e) = &result {
         tracing::warn!("wallet PSKB: {e:#}");
@@ -434,16 +545,18 @@ pub async fn run(
             mnemonic,
             passphrase,
         } => {
-            busy(&app, "", Some("Looking for accounts…")).await;
-            let result = reg
-                .discover(
+            let result = while_busy(
+                &app,
+                NO_FILE,
+                "Looking for accounts…",
+                reg.discover(
                     mnemonic,
                     passphrase,
                     super::DISCOVER_ADDRESSES,
                     super::DISCOVER_ACCOUNTS,
-                )
-                .await;
-            busy(&app, "", None).await;
+                ),
+            )
+            .await;
             let mut app = app.write().await;
             app.wallets.discovery = Some(match result {
                 Ok(d) => DiscoveryResult {
@@ -463,9 +576,7 @@ pub async fn run(
         }
         WalletCommand::Create(args) => {
             let title = args.title.clone();
-            busy(&app, "", Some("Creating the wallet…")).await;
-            let result = reg.create(args).await;
-            busy(&app, "", None).await;
+            let result = while_busy(&app, NO_FILE, "Creating the wallet…", reg.create(args)).await;
             match result {
                 Ok(_) => done(&app, format!("Created the wallet “{title}”")).await,
                 Err(e) => fail(&app, "Couldn't create the wallet", e).await,
@@ -482,9 +593,7 @@ pub async fn run(
             Err(e) => fail(&app, "Couldn't import the wallet file", e).await,
         },
         WalletCommand::Open { file, secret } => {
-            busy(&app, &file, Some("Opening…")).await;
-            let result = reg.open(&file, secret).await;
-            busy(&app, &file, None).await;
+            let result = while_busy(&app, &file, "Opening…", reg.open(&file, secret)).await;
             match result {
                 Ok(()) => done(&app, format!("Opened `{file}`")).await,
                 Err(e) => fail(&app, &format!("Couldn't open `{file}`"), e).await,
@@ -527,11 +636,13 @@ pub async fn run(
             name,
             accounts,
         } => {
-            busy(&app, &file, Some("Adding the key…")).await;
-            let result = reg
-                .add_key(&file, wallet_secret, mnemonic, passphrase, name, accounts)
-                .await;
-            busy(&app, &file, None).await;
+            let result = while_busy(
+                &app,
+                &file,
+                "Adding the key…",
+                reg.add_key(&file, wallet_secret, mnemonic, passphrase, name, accounts),
+            )
+            .await;
             match result {
                 Ok(()) => done(&app, "Added the key").await,
                 Err(e) => fail(&app, "Couldn't add the key", e).await,
@@ -976,6 +1087,32 @@ mod tests {
         // Another wallet's send never blocks this one's estimates.
         let _other = g.begin_send("v");
         assert!(g.begin_estimate("w", 4));
+    }
+
+    #[test]
+    fn a_pskb_request_that_panics_is_answered() {
+        let cmd = WalletCommand::PskbRead {
+            request: 7,
+            file: "w".into(),
+            account: "a".into(),
+            text: String::new(),
+        };
+        let mut w = WalletsState::default();
+        w.busy.insert("w".into(), "Reading…".into());
+        w.send
+            .insert("v".into(), SendStatus::Sending { submitted: 1 });
+        cmd.panic_cleanup().apply(&mut w);
+        assert!(matches!(
+            &w.pskb,
+            Some(PskbOutcome {
+                request: 7,
+                result: Err(_)
+            })
+        ));
+        assert!(w.busy.is_empty());
+        assert!(w.error.is_some());
+        // Another wallet's send is left alone.
+        assert_eq!(w.send["v"], SendStatus::Sending { submitted: 1 });
     }
 
     #[test]

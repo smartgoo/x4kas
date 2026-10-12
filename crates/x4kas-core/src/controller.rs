@@ -519,8 +519,7 @@ impl Controller {
     fn wallet_command(&mut self, cmd: crate::wallet::WalletCommand) {
         tracing::debug!(command = cmd.kind(), "wallet command");
         while self.wallet_tasks.try_join_next().is_some() {}
-        let kind = cmd.kind();
-        let file = cmd.file().map(str::to_string);
+        let cleanup = cmd.panic_cleanup();
         let app = self.app.clone();
         let run = crate::wallet::commands::run(
             self.wallets.clone(),
@@ -531,36 +530,14 @@ impl Controller {
         self.wallet_tasks.spawn(async move {
             use futures::FutureExt;
             // A panic (in the SDK, say) must not leave the request looking in progress.
-            // Only this request's wallet is touched: another wallet's send may be
-            // submitting, and calling it failed could have it sent twice.
-            if std::panic::AssertUnwindSafe(run).catch_unwind().await.is_err() {
-                tracing::error!(command = kind, "wallet request panicked");
+            if std::panic::AssertUnwindSafe(run)
+                .catch_unwind()
+                .await
+                .is_err()
+            {
+                tracing::error!(command = cleanup.kind(), "wallet request panicked");
                 let mut a = app.write().await;
-                a.wallets.error = Some(format!("The wallet request ({kind}) failed unexpectedly; see the log"));
-                let key = file.clone().unwrap_or_default();
-                if let Some(status) = a.wallets.send.get_mut(&key) {
-                    match (kind, &*status) {
-                        ("Send", crate::wallet::SendStatus::Sending { .. }) => {
-                            *status = crate::wallet::SendStatus::Failed(
-                                "the request failed unexpectedly: check the history before sending again".into(),
-                            )
-                        }
-                        ("Estimate", crate::wallet::SendStatus::Estimating) => {
-                            *status = crate::wallet::SendStatus::EstimateFailed(
-                                "the estimate failed unexpectedly; see the log".into(),
-                            )
-                        }
-                        _ => {}
-                    }
-                }
-                a.wallets.busy.remove(&key);
-                if kind == "SpeedUp"
-                    && let Some(s) = a.wallets.speed_up.as_mut()
-                    && Some(&s.file) == file.as_ref()
-                {
-                    s.busy = false;
-                    s.error = Some("the request failed unexpectedly: check the history".into());
-                }
+                cleanup.apply(&mut a.wallets);
                 a.mark_dirty();
             }
         });
@@ -1350,13 +1327,25 @@ impl Controller {
     }
 
     async fn set_label(&mut self, address: String, name: Option<String>) {
+        // Off the controller's thread: the save waits (up to `config::LOCK_WAIT`) for a
+        // lock another process may hold.
+        let saved = tokio::task::spawn_blocking(move || {
+            crate::labels::UserLabels::update_file(&address, name.as_deref())
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow!("{e}")));
         let mut app = self.app.write().await;
-        let mut book = (*app.labels).clone();
-        if let Err(e) = book.set_user(&address, name.as_deref()) {
-            tracing::warn!("couldn't save the labels: {e:#}");
-            app.watch.status.last_error = Some(format!("save labels: {e}"));
+        match saved {
+            Ok(user) => {
+                let mut book = (*app.labels).clone();
+                book.set_user_labels(user);
+                app.labels = Arc::new(book);
+            }
+            Err(e) => {
+                tracing::warn!("couldn't save the labels: {e:#}");
+                app.watch.status.last_error = Some(format!("save labels: {e}"));
+            }
         }
-        app.labels = Arc::new(book);
         app.mark_dirty();
     }
 

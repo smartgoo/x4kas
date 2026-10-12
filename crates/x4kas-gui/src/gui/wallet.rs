@@ -25,14 +25,15 @@ use super::widgets::{
 use x4kas_core::app::{ActiveConnection, App};
 use x4kas_core::controller::{CommandSender, UiCommand};
 use x4kas_core::format::{
-    format_sompi_exact, format_usd_exact, format_utc, parse_kas_to_sompi, parse_usd,
-    shorten_middle, sompi_to_usd, usd_to_sompi,
+    format_sompi_exact, format_usd_exact, format_utc, parse_kas_to_sompi, shorten_middle,
+    sompi_to_usd,
 };
 use x4kas_core::wallet::{
-    AccountView, Chain, CoinControl, CreateWallet, GAP_LIMIT, HistoryKind, KeyView, LabelKind,
-    MAX_FEE_RATE, Outpoint, PaymentUri, PrivacyReport, PskbDone, PskbSummary, QrMatrix, Secret,
-    SendDraft, SendPreview, SendStatus, SendTarget, SendWarning, SyncView, UtxoRow, UtxoState,
-    WalletCommand, WalletsState, address_groups, password_problem, zeroize_string,
+    AccountView, AmountUnit, Chain, CoinControl, CreateWallet, GAP_LIMIT, HistoryKind, KeyView,
+    LabelKind, MAX_FEE_RATE, Outpoint, PaymentUri, PrivacyReport, PskbDone, PskbSummary, QrMatrix,
+    Secret, SendDraft, SendPreview, SendStatus, SendTarget, SendWarning, SyncView, UtxoRow,
+    UtxoState, WalletCommand, WalletsState, address_groups, parse_send_amount, password_problem,
+    zeroize_string,
 };
 use x4kas_core::watch::validate_address;
 
@@ -1729,17 +1730,12 @@ impl WalletTab {
                                 .desired_width(120.0),
                         );
                         if !max && !amount.trim().is_empty() {
-                            let price =
-                                app.market_data.as_ref().map(|m| m.price_usd).unwrap_or(0.0);
+                            let unit = amount_unit(app, self.send.usd);
+                            let sompi = parse_send_amount(amount, unit).ok();
                             let other = if self.send.usd {
-                                parse_usd(amount)
-                                    .and_then(|v| usd_to_sompi(v, price))
-                                    .map(|s| format!("≈ {} KAS", kas(s)))
+                                sompi.map(|s| format!("≈ {} KAS", kas(s)))
                             } else {
-                                parse_kas_to_sompi(amount)
-                                    .filter(|v| *v > 0)
-                                    .and_then(|v| usd(app, v as u64))
-                                    .map(|u| format!("≈ {u}"))
+                                sompi.and_then(|v| usd(app, v)).map(|u| format!("≈ {u}"))
                             };
                             if let Some(o) = other {
                                 ui.label(RichText::new(o).weak());
@@ -2132,26 +2128,15 @@ impl WalletTab {
             SendTarget::Max(to.to_string())
         } else {
             let mut outputs = Vec::new();
-            let price = app.market_data.as_ref().map(|m| m.price_usd).unwrap_or(0.0);
+            let unit = amount_unit(app, f.usd);
             for (i, (to, amount)) in f.outputs.iter().enumerate() {
                 if to.trim().is_empty() || amount.trim().is_empty() {
                     return None;
                 }
-                let sompi = if f.usd {
-                    parse_usd(amount)
-                        .and_then(|v| usd_to_sompi(v, price))
-                        .and_then(|v| i64::try_from(v).ok())
-                } else {
-                    parse_kas_to_sompi(amount)
-                };
-                match sompi {
-                    Some(v) if v > 0 => outputs.push((to.trim().to_string(), v as u64)),
-                    _ => {
-                        errors.push(format!(
-                            "output {}: `{}` isn't a positive amount",
-                            i + 1,
-                            amount.trim()
-                        ));
+                match parse_send_amount(amount, unit) {
+                    Ok(v) => outputs.push((to.trim().to_string(), v)),
+                    Err(e) => {
+                        errors.push(format!("output {}: {e}", i + 1));
                         return None;
                     }
                 }
@@ -3553,7 +3538,7 @@ impl WalletTab {
                     if ui.add(primary_button("I wrote it down")).clicked() {
                         if kind == "mnemonic" {
                             let n = secret.0.split_whitespace().count();
-                            b.verify = pick_positions(n, self.request_seq)
+                            b.verify = x4kas_core::wallet::check_positions(n)
                                 .into_iter()
                                 .map(|p| (p, String::new()))
                                 .collect();
@@ -3722,7 +3707,7 @@ impl WalletTab {
                             w.step = CreateStep::Secure;
                         } else {
                             let n = w.mnemonic.0.split_whitespace().count();
-                            w.verify = pick_positions(n, w.request)
+                            w.verify = x4kas_core::wallet::check_positions(n)
                                 .into_iter()
                                 .map(|p| (p, String::new()))
                                 .collect();
@@ -3892,24 +3877,13 @@ impl WalletTab {
     }
 }
 
-/// Three distinct word positions to ask back, varying per wizard.
-fn pick_positions(n: usize, seed: u64) -> Vec<usize> {
-    let mut out = Vec::new();
-    let mut x = seed
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407)
-        ^ x4kas_core::format::now_ms();
-    while out.len() < 3.min(n) {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        let p = (x % n as u64) as usize;
-        if !out.contains(&p) {
-            out.push(p);
-        }
+/// What the send form's amounts are in: KAS, or USD at the market price if known.
+fn amount_unit(app: &App, usd: bool) -> AmountUnit {
+    if usd {
+        AmountUnit::Usd(app.market_data.as_ref().map(|m| m.price_usd))
+    } else {
+        AmountUnit::Kas
     }
-    out.sort();
-    out
 }
 
 /// A table cell with a label, or a dim "add" link; true when clicked (to edit it).
@@ -4029,11 +4003,12 @@ fn pskb_summary(ui: &mut Ui, app: &App, s: &PskbSummary) {
                     (false, false) => "Pays".to_string(),
                 };
                 kv_with(ui, &label, |ui| {
-                    if o.address.starts_with('(') {
-                        ui.label(RichText::new(&o.address).color(theme::WARN));
-                    } else {
+                    match &o.address {
                         // No label chip: ownership is `o.own`, derived, never a label's.
-                        address_bare(ui, &o.address);
+                        Some(address) => address_bare(ui, address),
+                        None => {
+                            ui.label(RichText::new(o.shown()).color(theme::WARN));
+                        }
                     }
                     let amount = kas_usd(app, o.amount);
                     if o.own {
@@ -4055,10 +4030,8 @@ fn pskb_summary(ui: &mut Ui, app: &App, s: &PskbSummary) {
             )
             .color(theme::LABEL),
         );
-        for o in external {
-            if !o.address.starts_with('(') {
-                address_in_groups(ui, &o.address);
-            }
+        for address in external.iter().filter_map(|o| o.address.as_ref()) {
+            address_in_groups(ui, address);
         }
     }
     if let Some(why) = s.refusal() {

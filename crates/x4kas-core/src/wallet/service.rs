@@ -51,6 +51,11 @@ use crate::app::App;
 use crate::controller::RemoteTarget;
 use crate::index::IndexStore;
 
+mod labels;
+mod privacy;
+mod rbf;
+mod signing;
+
 /// How long a refresh waits for more events before rebuilding the views.
 const REFRESH_DEBOUNCE: Duration = Duration::from_millis(400);
 /// How a "Max" send's search first steps down from a consolidation's amount (doubling).
@@ -138,6 +143,25 @@ pub fn generate_mnemonic(words: u8) -> Result<String> {
     };
     let m = Mnemonic::random(count, Language::English).map_err(|e| anyhow!("{e}"))?;
     Ok(m.phrase().to_string())
+}
+
+/// Which words of a `words`-word mnemonic to ask back to check a backup: three (or
+/// every word of a shorter one) at random, by 0-based position, in order.
+pub fn check_positions(words: usize) -> Vec<usize> {
+    use std::hash::{BuildHasher, RandomState};
+    // RandomState is seeded from the OS: enough to pick which words to ask.
+    let seed = RandomState::new();
+    let mut picked: Vec<usize> = Vec::new();
+    let mut n = 0u64;
+    while picked.len() < 3.min(words) {
+        let p = (seed.hash_one(n) % words as u64) as usize;
+        if !picked.contains(&p) {
+            picked.push(p);
+        }
+        n += 1;
+    }
+    picked.sort_unstable();
+    picked
 }
 
 /// Whether a phrase is a valid BIP39 mnemonic (words, checksum).
@@ -355,6 +379,14 @@ impl HistoryFacts {
 }
 
 impl Handle {
+    /// The node the wallet talks to, or an error when it isn't connected.
+    fn connected_rpc(&self) -> Result<Arc<DynRpcApi>> {
+        match self.wallet.try_rpc_api() {
+            Some(api) if self.wallet.is_connected() => Ok(api),
+            _ => bail!("the wallet isn't connected to a node"),
+        }
+    }
+
     async fn stop(&self) {
         if self
             .started
@@ -365,6 +397,9 @@ impl Handle {
         }
     }
 }
+
+/// An account's send lock, held (`WalletRegistry::lock_sends`).
+type SendGuard = tokio::sync::OwnedMutexGuard<()>;
 
 /// A generator over a draft's inputs.
 struct Built {
@@ -541,57 +576,6 @@ async fn check_address_indexes(wallet: &Arc<Wallet>) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// The wallet's own record of an outgoing transaction of the account: the transaction
-/// and the fees it paid. A speed-up rebuilds from this, never from the node's copy.
-async fn own_outgoing(
-    handle: &Handle,
-    acc: &Arc<dyn Account>,
-    id: &kaspa_consensus_core::tx::TransactionId,
-) -> Result<(kaspa_consensus_core::tx::Transaction, u64)> {
-    let store = handle
-        .wallet
-        .store()
-        .as_transaction_record_store()
-        .map_err(err)?;
-    let record = store
-        .load_single(&Binding::Account(*acc.id()), &handle.network, id)
-        .await
-        .map_err(|_| anyhow!("the wallet has no record of sending this transaction"))?;
-    let (tx, fees) = match record.transaction_data() {
-        TransactionData::Outgoing {
-            transaction, fees, ..
-        }
-        | TransactionData::TransferOutgoing {
-            transaction, fees, ..
-        } => (transaction.clone(), *fees),
-        _ => bail!("only a transaction this account sent can be sped up"),
-    };
-    if tx.id() != *id {
-        bail!("the wallet's record of this transaction is damaged (its id doesn't match)");
-    }
-    Ok((tx, fees))
-}
-
-/// Whether the node's copy of a transaction spends and pays exactly what the wallet's
-/// record does.
-fn same_transaction(
-    node: &kaspa_rpc_core::RpcTransaction,
-    own: &kaspa_consensus_core::tx::Transaction,
-) -> bool {
-    node.inputs.len() == own.inputs.len()
-        && node.outputs.len() == own.outputs.len()
-        && node.payload == own.payload
-        && node.inputs.iter().zip(&own.inputs).all(|(n, o)| {
-            n.previous_outpoint.transaction_id == o.previous_outpoint.transaction_id
-                && n.previous_outpoint.index == o.previous_outpoint.index
-        })
-        && node
-            .outputs
-            .iter()
-            .zip(&own.outputs)
-            .all(|(n, o)| n.value == o.value && n.script_public_key == o.script_public_key)
 }
 
 fn err(e: impl std::fmt::Display) -> anyhow::Error {
@@ -1565,10 +1549,14 @@ impl WalletRegistry {
         depth: Option<u32>,
     ) -> Result<()> {
         let (_, acc) = self.account(file, account)?;
-        self.set_busy(file, Some("Scanning addresses…")).await;
-        let result = acc.clone().scan(window, depth).await.map_err(err);
-        self.set_busy(file, None).await;
-        result?;
+        while_busy(
+            &self.app,
+            file,
+            "Scanning addresses…",
+            acc.clone().scan(window, depth),
+        )
+        .await
+        .map_err(err)?;
         tracing::info!(file, depth, "account rescanned");
         self.refresh(file).await;
         Ok(())
@@ -2156,46 +2144,21 @@ impl WalletRegistry {
         payment_secret: Option<Secret>,
     ) -> Result<SendResult> {
         let (handle, acc) = self.account(file, &draft.account)?;
-        let sending = self
-            .send_lock(file, &acc.id().to_string())
-            .lock_owned()
-            .await;
-        if reviewed.draft.as_ref() != Some(draft) {
-            bail!("the send isn't the one reviewed; review it again");
-        }
-        if handle.wallet.try_rpc_api().is_none() || !handle.wallet.is_connected() {
-            bail!("the wallet isn't connected to a node");
-        }
-        if reviewed.inputs.is_empty() {
-            bail!("the reviewed send has no inputs; review it again");
-        }
-        self.check_not_frozen(file, &acc, draft, reviewed)?;
-        let pinned = pinned(draft, reviewed);
+        let sending = self.lock_sends(file, &acc).await;
+        handle.connected_rpc()?;
+        let pinned = self.check_reviewed(file, &acc, draft, reviewed)?;
         let keydata = acc
             .prv_key_data(wallet_secret)
             .await
             .map_err(|e| anyhow!("{e}"))?;
         let signer = Arc::new(Signer::new(acc.clone(), keydata, payment_secret));
-        let destination = Self::destination(handle.network, &pinned.target, None)?;
-        let busy = self.mempool_spent(file, &handle, &acc).await;
-        let built = self.generator(
-            &handle,
-            file,
-            &acc,
-            &pinned,
-            destination,
-            Some(signer),
-            &busy,
-        )?;
-        let run = Self::run_to_end(&built).await?;
-        let generated = Self::preview(&pinned, None, built.total, &run);
-        if let Some(diff) = review_mismatch(reviewed, &generated) {
-            bail!("the send changed since the review ({diff}); review it again");
-        }
+        let (run, generated) = self
+            .regenerate(&handle, file, &acc, &pinned, reviewed, Some(signer))
+            .await?;
         for tx in &run.transactions {
             tx.try_sign().map_err(err)?;
         }
-        let api = handle.wallet.rpc_api();
+        let api = handle.connected_rpc()?;
         let total = run.transactions.len();
         let result = SendResult {
             txids: Vec::new(),
@@ -2203,23 +2166,84 @@ impl WalletRegistry {
             amount: generated.amount,
             error: None,
         };
-        // Submitted in a task of its own, holding the send lock: a request aborted at
-        // shutdown never stops a batch halfway, and closing the wallet waits for it.
         let this = self.clone();
         let file_name = file.to_string();
         let transactions = run.transactions;
-        let sent = tokio::spawn(async move {
-            let _sending = sending;
+        let sent = Self::submit_holding(sending, "send", async move {
             this.submit(&file_name, &api, transactions, total, result)
                 .await
         })
-        .await
-        .map_err(|e| anyhow!("the send task failed: {e}"))?;
+        .await;
         if sent.as_ref().is_ok_and(|r| !r.txids.is_empty()) {
             let paid = generated.payments.iter().map(|(a, _)| a.clone()).collect();
             self.remember_paid(file, &handle, paid).await;
         }
         sent
+    }
+
+    /// Take the account's send lock (`send_lock`), held until the guard drops.
+    async fn lock_sends(&self, file: &str, acc: &Arc<dyn Account>) -> SendGuard {
+        self.send_lock(file, &acc.id().to_string())
+            .lock_owned()
+            .await
+    }
+
+    /// Run a submission in a task of its own that holds the send lock: a request
+    /// aborted at shutdown never stops a batch halfway, and closing the wallet waits
+    /// for it. `what` names it in the error when the task itself fails.
+    async fn submit_holding<T: Send + 'static>(
+        sending: SendGuard,
+        what: &str,
+        submission: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> Result<T> {
+        tokio::spawn(async move {
+            let _sending = sending;
+            submission.await
+        })
+        .await
+        .map_err(|e| anyhow!("the {what} task failed: {e}"))?
+    }
+
+    /// The checks every reviewed send passes before it is generated again: `draft` is
+    /// the draft `reviewed` previews, it has inputs, and none was frozen since. The
+    /// draft with the review's inputs and amount pinned (`pinned`).
+    fn check_reviewed(
+        &self,
+        file: &str,
+        acc: &Arc<dyn Account>,
+        draft: &SendDraft,
+        reviewed: &SendPreview,
+    ) -> Result<SendDraft> {
+        if reviewed.draft.as_ref() != Some(draft) {
+            bail!("the send isn't the one reviewed; review it again");
+        }
+        if reviewed.inputs.is_empty() {
+            bail!("the reviewed send has no inputs; review it again");
+        }
+        self.check_not_frozen(file, acc, draft, reviewed)?;
+        Ok(pinned(draft, reviewed))
+    }
+
+    /// Generate a pinned reviewed send again (signed when `signer` is given), refusing
+    /// it when the transactions differ from the review (`review_mismatch`).
+    async fn regenerate(
+        &self,
+        handle: &Handle,
+        file: &str,
+        acc: &Arc<dyn Account>,
+        pinned: &SendDraft,
+        reviewed: &SendPreview,
+        signer: Option<Arc<Signer>>,
+    ) -> Result<(Generated, SendPreview)> {
+        let destination = Self::destination(handle.network, &pinned.target, None)?;
+        let busy = self.mempool_spent(file, handle, acc).await;
+        let built = self.generator(handle, file, acc, pinned, destination, signer, &busy)?;
+        let run = Self::run_to_end(&built).await?;
+        let generated = Self::preview(pinned, None, built.total, &run);
+        if let Some(diff) = review_mismatch(reviewed, &generated) {
+            bail!("the send changed since the review ({diff}); review it again");
+        }
+        Ok((run, generated))
     }
 
     /// Refuse a reviewed send that spends a UTXO frozen since the review (one the user
@@ -2496,15 +2520,6 @@ impl WalletRegistry {
     }
 
     // ---- the views ----
-
-    async fn set_busy(&self, file: &str, what: Option<&str>) {
-        let mut app = self.app.write().await;
-        match what {
-            Some(w) => app.wallets.busy.insert(file.to_string(), w.to_string()),
-            None => app.wallets.busy.remove(file),
-        };
-        app.mark_dirty();
-    }
 
     async fn set_sync(&self, file: &str, sync: SyncView) {
         let mut app = self.app.write().await;
@@ -2917,837 +2932,6 @@ impl WalletRegistry {
             txid: Some(row.txid),
         });
         app.mark_dirty();
-    }
-}
-
-/// Power-user features: labels, exports, message signing, offline signing (PSKB),
-/// replacing a stuck transaction, and the privacy check.
-impl WalletRegistry {
-    // ---- labels ----
-
-    /// Set (or with an empty `label`, remove) a wallet label.
-    pub async fn set_label(
-        &self,
-        file: &str,
-        kind: LabelKind,
-        key: &str,
-        label: &str,
-    ) -> Result<()> {
-        let path = WalletMeta::path(&self.folder, file);
-        let (key, label) = (key.to_string(), label.to_string());
-        tokio::task::spawn_blocking(move || {
-            WalletMeta::update_file(&path, |m| m.labels.set(kind, &key, &label))
-        })
-        .await??;
-        self.refresh(file).await;
-        Ok(())
-    }
-
-    /// The wallet's labels as a BIP329 file: its labels, frozen outputs and accounts.
-    pub async fn export_bip329(&self, file: &str) -> Result<String> {
-        let handle = self.handle(file)?;
-        let meta = WalletMeta::load(&WalletMeta::path(&self.folder, file))?;
-        let coins = CoinFile::load(&CoinFile::path(&self.folder, file))?;
-        let mut frozen = Vec::new();
-        let mut accounts = Vec::new();
-        for acc in handle.wallet.active_accounts().collect() {
-            frozen.extend(coins.frozen(&acc.id().to_string()));
-            let view = account_view(&acc);
-            let name = view.display_name();
-            for x in view.xpub {
-                accounts.push((x, name.clone()));
-            }
-        }
-        super::bip329::export(&meta.labels, &frozen, &accounts)
-    }
-
-    /// Apply a BIP329 file: its labels, and freezes for the outputs it marks unspendable
-    /// that are UTXOs of an account here. Returns a line saying what it did.
-    pub async fn import_bip329(&self, file: &str, text: &str) -> Result<String> {
-        let import = super::bip329::parse(text)?;
-        let path = WalletMeta::path(&self.folder, file);
-        let labels = import.labels.clone();
-        tokio::task::spawn_blocking(move || {
-            WalletMeta::update_file(&path, |m| {
-                for (kind, key, label) in &labels {
-                    m.labels.set(*kind, key, label);
-                }
-            })
-        })
-        .await??;
-        // Freeze each output under the account that holds it.
-        let owners: HashMap<Outpoint, String> = {
-            let app = self.app.read().await;
-            app.wallets
-                .open
-                .get(file)
-                .map(|w| {
-                    w.accounts
-                        .iter()
-                        .flat_map(|a| a.utxos.iter().map(|u| (u.outpoint.clone(), a.id.clone())))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let mut by_account: BTreeMap<String, Vec<Outpoint>> = BTreeMap::new();
-        let mut unknown = 0;
-        for o in &import.frozen {
-            match owners.get(o) {
-                Some(a) => by_account.entry(a.clone()).or_default().push(o.clone()),
-                None => unknown += 1,
-            }
-        }
-        let mut frozen = 0;
-        for (account, outpoints) in by_account {
-            frozen += outpoints.len();
-            self.set_frozen(file, &account, outpoints, true).await?;
-        }
-        self.refresh(file).await;
-        tracing::info!(
-            file,
-            labels = import.labels.len(),
-            frozen,
-            "BIP329 labels imported"
-        );
-        let mut line = format!(
-            "Imported {} label{}",
-            import.labels.len(),
-            if import.labels.len() == 1 { "" } else { "s" }
-        );
-        if frozen > 0 {
-            line.push_str(&format!(", froze {frozen} UTXOs"));
-        }
-        if unknown > 0 {
-            line.push_str(&format!(
-                ", {unknown} unspendable outputs aren't UTXOs here"
-            ));
-        }
-        if import.skipped > 0 {
-            line.push_str(&format!(", skipped {} other records", import.skipped));
-        }
-        Ok(line)
-    }
-
-    /// An account's whole history as CSV (for accounting): time, transaction, kind,
-    /// amounts in sompi and KAS, fees, addresses and the wallet's label.
-    pub async fn history_csv(&self, file: &str, account: &str) -> Result<String> {
-        let (handle, acc) = self.account(file, account)?;
-        let store = handle
-            .wallet
-            .store()
-            .as_transaction_record_store()
-            .map_err(err)?;
-        let binding = Binding::Account(*acc.id());
-        let total = store
-            .load_range(&binding, &handle.network, None, 0..0)
-            .await
-            .map_err(err)?
-            .total as usize;
-        let range = store
-            .load_range(&binding, &handle.network, None, 0..total)
-            .await
-            .map_err(err)?;
-        let meta = WalletMeta::load(&WalletMeta::path(&self.folder, file)).unwrap_or_default();
-        let mut rows: Vec<HistoryRow> = range.transactions.iter().map(|r| history_row(r)).collect();
-        rows.sort_by(|a, b| {
-            a.time_ms
-                .cmp(&b.time_ms)
-                .then(a.block_daa_score.cmp(&b.block_daa_score))
-        });
-        let field = crate::index::export::csv_field;
-        let mut out = String::from(
-            "time_utc,txid,kind,value_sompi,value_kas,fees_sompi,fees_kas,daa_score,addresses,label\n",
-        );
-        for r in rows {
-            let label = meta
-                .labels
-                .get(LabelKind::Transaction, &r.txid)
-                .unwrap_or("");
-            let sign = if r.kind.is_incoming() { "" } else { "-" };
-            out.push_str(&format!(
-                "{},{},{},{sign}{},{sign}{},{},{},{},{},{}\n",
-                r.time_ms.map(crate::format::format_utc).unwrap_or_default(),
-                r.txid,
-                field(r.kind.label()),
-                r.value,
-                crate::format::format_sompi_exact(r.value as i64),
-                r.fees.map(|f| f.to_string()).unwrap_or_default(),
-                r.fees
-                    .map(|f| crate::format::format_sompi_exact(f as i64))
-                    .unwrap_or_default(),
-                r.block_daa_score,
-                field(&r.addresses.join(" ")),
-                field(label),
-            ));
-        }
-        Ok(out)
-    }
-
-    // ---- messages ----
-
-    /// Sign a message with the key of one of the account's addresses; the signature as hex.
-    pub async fn sign_message(
-        &self,
-        file: &str,
-        account: &str,
-        address: &str,
-        message: &str,
-        wallet_secret: Secret,
-        payment_secret: Option<Secret>,
-    ) -> Result<String> {
-        let (_, acc) = self.account(file, account)?;
-        if acc.clone().as_derivation_capable().is_err() {
-            bail!("this account can't sign messages");
-        }
-        let address = Address::try_from(address.trim()).map_err(|e| anyhow!("{e}"))?;
-        let keydata = acc
-            .prv_key_data(wallet_secret)
-            .await
-            .map_err(|e| anyhow!("{e}"))?;
-        let keys = acc
-            .clone()
-            .create_address_private_keys(&keydata, &payment_secret, &[&address])
-            .map_err(|_| anyhow!("{address} isn't an address of this account"))?;
-        let (_, key) = keys
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("{address} isn't an address of this account"))?;
-        tracing::info!(file, "message signed");
-        super::message::sign(message, &key.secret_bytes())
-    }
-
-    // ---- offline signing (PSKB) ----
-
-    /// The unsigned bundle of a reviewed send (a watch-only account's too), with its
-    /// inputs and amount pinned as a send pins them.
-    pub async fn pskb_create(
-        &self,
-        file: &str,
-        draft: &SendDraft,
-        reviewed: &SendPreview,
-    ) -> Result<PskbDone> {
-        let (handle, acc) = self.account(file, &draft.account)?;
-        // Built as a send is: one at a time per account, so two never pick the same
-        // UTXOs, and never spending a UTXO frozen since the review.
-        let _sending = self
-            .send_lock(file, &acc.id().to_string())
-            .lock_owned()
-            .await;
-        if reviewed.draft.as_ref() != Some(draft) {
-            bail!("the send isn't the one reviewed; review it again");
-        }
-        if reviewed.inputs.is_empty() {
-            bail!("the reviewed send has no inputs; review it again");
-        }
-        self.check_not_frozen(file, &acc, draft, reviewed)?;
-        let pinned = pinned(draft, reviewed);
-        let destination = Self::destination(handle.network, &pinned.target, None)?;
-        let busy = self.mempool_spent(file, &handle, &acc).await;
-        let built = self.generator(&handle, file, &acc, &pinned, destination, None, &busy)?;
-        let run = Self::run_to_end(&built).await?;
-        let generated = Self::preview(&pinned, None, built.total, &run);
-        if let Some(diff) = review_mismatch(reviewed, &generated) {
-            bail!("the send changed since the review ({diff}); review it again");
-        }
-        let bundle = super::pskb::from_pending(&run.transactions)?;
-        tracing::info!(file, transactions = run.transactions.len(), "PSKB created");
-        let own = Self::own_addresses(&acc)?;
-        Self::bundle_done(&bundle, handle.network, &own)
-    }
-
-    /// The account's addresses a bundle may spend or pay: both chains up to
-    /// `PSKB_SIGN_DEPTH` or past the account's own index (deriving them only fills the
-    /// SDK's address map; the account's indexes don't move).
-    fn own_addresses(acc: &Arc<dyn Account>) -> Result<HashSet<Address>> {
-        let mut own = HashSet::new();
-        if let Ok(d) = acc.clone().as_derivation_capable() {
-            let manager = d.derivation();
-            for m in [
-                manager.receive_address_manager(),
-                manager.change_address_manager(),
-            ] {
-                let depth = (m.index() + 1).max(PSKB_SIGN_DEPTH);
-                own.extend(m.get_range(0..depth).map_err(err)?);
-            }
-        } else {
-            own.extend(acc.receive_address().ok());
-            own.extend(acc.change_address().ok());
-        }
-        Ok(own)
-    }
-
-    fn summarize_bundle(
-        bundle: &kaspa_wallet_pskt::bundle::Bundle,
-        network: NetworkId,
-        own: &HashSet<Address>,
-    ) -> Result<super::pskb::PskbSummary> {
-        super::pskb::summarize(bundle, Prefix::from(network), |a| own.contains(a))
-    }
-
-    fn bundle_done(
-        bundle: &kaspa_wallet_pskt::bundle::Bundle,
-        network: NetworkId,
-        own: &HashSet<Address>,
-    ) -> Result<PskbDone> {
-        Ok(PskbDone::Bundle {
-            text: super::pskb::to_text(bundle)?,
-            summary: Self::summarize_bundle(bundle, network, own)?,
-        })
-    }
-
-    /// What a bundle does, read for an account (which outputs are its own).
-    pub fn pskb_read(&self, file: &str, account: &str, text: &str) -> Result<PskbDone> {
-        let (handle, acc) = self.account(file, account)?;
-        let own = Self::own_addresses(&acc)?;
-        let bundle = super::pskb::parse(text)?;
-        Ok(PskbDone::Bundle {
-            // The text as given, so a reader can tell it apart from text edited since.
-            text: text.trim().to_string(),
-            summary: Self::summarize_bundle(&bundle, handle.network, &own)?,
-        })
-    }
-
-    /// Sign a bundle with an account's keys (no node needed). `reviewed` is the summary
-    /// the user saw ([`pskb_read`](Self::pskb_read) of the same text): nothing is signed
-    /// unless the bundle still reads the same, and never a bundle whose earlier
-    /// transactions pay outside the account or that spends inputs the account doesn't
-    /// hold.
-    pub async fn pskb_sign(
-        &self,
-        file: &str,
-        account: &str,
-        text: &str,
-        reviewed: &super::pskb::PskbSummary,
-        wallet_secret: Secret,
-        payment_secret: Option<Secret>,
-    ) -> Result<PskbDone> {
-        let (handle, acc) = self.account(file, account)?;
-        let bundle = super::pskb::parse(text)?;
-        // The inputs may sit past the addresses this wallet derived itself:
-        // `own_addresses` derives far enough for the signer to find their keys.
-        let own = Self::own_addresses(&acc)?;
-        let summary = Self::summarize_bundle(&bundle, handle.network, &own)?;
-        if &summary != reviewed {
-            bail!("the bundle isn't the one reviewed; read it again");
-        }
-        if let Some(why) = summary.refusal() {
-            bail!("refusing to sign: {why}");
-        }
-        let signed = acc
-            .clone()
-            .pskb_sign(&bundle, wallet_secret, payment_secret, None)
-            .await
-            .map_err(|e| anyhow!("{e}"))?;
-        tracing::info!(file, "PSKB signed");
-        Self::bundle_done(&signed, handle.network, &own)
-    }
-
-    /// Submit a signed bundle's transactions, in order, stopping at the first that fails
-    /// (a batch's later transactions spend the earlier ones' outputs). `reviewed` is the
-    /// summary the user saw of the same text. The ids submitted come back even when a
-    /// later one failed (`PskbDone::Broadcast::error`).
-    pub async fn pskb_broadcast(
-        self: &Arc<Self>,
-        file: &str,
-        account: &str,
-        text: &str,
-        reviewed: &super::pskb::PskbSummary,
-    ) -> Result<PskbDone> {
-        let (_, acc) = self.account(file, account)?;
-        // One submission at a time per account, and closing the wallet waits for it.
-        let sending = self
-            .send_lock(file, &acc.id().to_string())
-            .lock_owned()
-            .await;
-        // Run in a task of its own, holding the lock: a request aborted at shutdown
-        // never stops a batch halfway.
-        let this = self.clone();
-        let (file, account, text, reviewed) = (
-            file.to_string(),
-            account.to_string(),
-            text.to_string(),
-            reviewed.clone(),
-        );
-        tokio::spawn(async move {
-            let _sending = sending;
-            this.pskb_broadcast_locked(&file, &account, &text, &reviewed)
-                .await
-        })
-        .await
-        .map_err(|e| anyhow!("the broadcast task failed: {e}"))?
-    }
-
-    /// `pskb_broadcast` with the account's send lock held.
-    async fn pskb_broadcast_locked(
-        &self,
-        file: &str,
-        account: &str,
-        text: &str,
-        reviewed: &super::pskb::PskbSummary,
-    ) -> Result<PskbDone> {
-        use kaspa_wallet_core::account::pskb::{
-            finalize_pskt_one_or_more_sig_and_redeem_script, pskt_to_pending_transaction,
-        };
-        use kaspa_wallet_pskt::prelude::{Creator, PSKT};
-
-        let (handle, acc) = self.account(file, account)?;
-        if handle.wallet.try_rpc_api().is_none() || !handle.wallet.is_connected() {
-            bail!("the wallet isn't connected to a node");
-        }
-        let bundle = super::pskb::parse(text)?;
-        let own = Self::own_addresses(&acc)?;
-        let summary = Self::summarize_bundle(&bundle, handle.network, &own)?;
-        if &summary != reviewed {
-            bail!("the bundle isn't the one reviewed; read it again");
-        }
-        if !summary.is_signed() {
-            bail!(
-                "{} of {} inputs aren't signed yet",
-                summary.inputs - summary.signed_inputs,
-                summary.inputs
-            );
-        }
-        let rpc = handle.wallet.rpc_api();
-        let change = acc.change_address().map_err(err)?;
-        let total = bundle.0.len();
-        let mut txids = Vec::new();
-        let mut error = None;
-        for (i, inner) in bundle.iter().cloned().enumerate() {
-            let submitted = async {
-                let pskt = PSKT::<Creator>::from(inner)
-                    .constructor()
-                    .updater()
-                    .signer()
-                    .finalizer();
-                let finalized =
-                    finalize_pskt_one_or_more_sig_and_redeem_script(pskt).map_err(err)?;
-                let pending = pskt_to_pending_transaction(
-                    finalized,
-                    handle.network,
-                    change.clone(),
-                    Some(acc.utxo_context().clone()),
-                )
-                .map_err(err)?;
-                pending.try_submit(&rpc).await.map_err(err)
-            }
-            .await;
-            match submitted {
-                Ok(id) => txids.push(id.to_string()),
-                Err(e) => {
-                    error = Some(format!("transaction {} of {total}: {e:#}", i + 1));
-                    break;
-                }
-            }
-        }
-        match &error {
-            None => tracing::info!(file, transactions = txids.len(), "PSKB broadcast"),
-            Some(e) => tracing::warn!(
-                file,
-                submitted = txids.len(),
-                total,
-                "PSKB broadcast stopped: {e}"
-            ),
-        }
-        let paid = summary
-            .transactions
-            .iter()
-            .take(txids.len())
-            .flat_map(|t| &t.outputs)
-            .filter(|o| !o.own && !o.address.starts_with('('))
-            .map(|o| o.address.clone())
-            .collect();
-        self.remember_paid(file, &handle, paid).await;
-        self.refresh(file).await;
-        if txids.is_empty()
-            && let Some(e) = error
-        {
-            bail!("{e}");
-        }
-        Ok(PskbDone::Broadcast { txids, error })
-    }
-
-    // ---- replace by fee ----
-
-    /// Replace an outgoing transaction still in the mempool with one paying `fee_rate`:
-    /// the same inputs and payments, the change smaller by the extra fee. Without
-    /// `secrets` only the fees are worked out: `(old fees, new fees, txid)`, the txid set
-    /// once submitted, and the payments it keeps (shown to the user with the fees). With
-    /// them, `expected` is the quote the user was shown: nothing is signed unless the
-    /// replacement still pays exactly those fees and payments. A transaction
-    /// whose outputs another mempool transaction spends (a batch's earlier one) isn't
-    /// replaced, since the node would drop that one with it.
-    pub async fn speed_up(
-        self: &Arc<Self>,
-        file: &str,
-        account: &str,
-        txid: &str,
-        fee_rate: f64,
-        secrets: Option<(Secret, Option<Secret>)>,
-        expected: Option<SpeedUpQuote>,
-    ) -> Result<(SpeedUpQuote, Option<String>)> {
-        if !fee_rate.is_finite() || !(1.0..=MAX_FEE_RATE).contains(&fee_rate) {
-            bail!("the fee rate must be between 1 and {MAX_FEE_RATE} sompi/gram");
-        }
-        if secrets.is_some() && expected.is_none() {
-            bail!("work out the replacement's fees before signing it");
-        }
-        let (_, acc) = self.account(file, account)?;
-        let sending = self
-            .send_lock(file, &acc.id().to_string())
-            .lock_owned()
-            .await;
-        // In a task of its own, holding the lock, as a send's submission.
-        let this = self.clone();
-        let (file, account, txid) = (file.to_string(), account.to_string(), txid.to_string());
-        tokio::spawn(async move {
-            let _sending = sending;
-            this.speed_up_locked(&file, &account, &txid, fee_rate, secrets, expected)
-                .await
-        })
-        .await
-        .map_err(|e| anyhow!("the replacement task failed: {e}"))?
-    }
-
-    /// `speed_up` with the account's send lock held.
-    ///
-    /// The replacement is built from the wallet's own record of the transaction, never
-    /// from the node's copy: a node could answer the mempool lookup with a transaction
-    /// spending the account's coins somewhere else, and the user would sign it. The
-    /// node's copy must match the record (inputs, outputs, payload), and its only say is
-    /// whether the transaction still waits in the mempool.
-    async fn speed_up_locked(
-        &self,
-        file: &str,
-        account: &str,
-        txid: &str,
-        fee_rate: f64,
-        secrets: Option<(Secret, Option<Secret>)>,
-        expected: Option<SpeedUpQuote>,
-    ) -> Result<(SpeedUpQuote, Option<String>)> {
-        let (handle, acc) = self.account(file, account)?;
-        if handle.wallet.try_rpc_api().is_none() || !handle.wallet.is_connected() {
-            bail!("the wallet isn't connected to a node");
-        }
-        let api = handle.wallet.rpc_api();
-        let id = kaspa_consensus_core::tx::TransactionId::from_str(txid.trim())
-            .map_err(|e| anyhow!("{txid}: {e}"))?;
-        let (tx, old_fees) = own_outgoing(&handle, &acc, &id).await?;
-        let entry = api.get_mempool_entry(id, false, false).await.map_err(|_| {
-            anyhow!("the transaction isn't in the node's mempool (already accepted, or dropped)")
-        })?;
-        if !same_transaction(&entry.transaction, &tx) {
-            bail!(
-                "the node's copy of the transaction differs from the wallet's record of it: \
-                 not replacing it (is the node trustworthy?)"
-            );
-        }
-        let prefix = Prefix::from(handle.network);
-        // Anything in the mempool spending this transaction's outputs goes with it.
-        let output_addresses: Vec<Address> = tx
-            .outputs
-            .iter()
-            .filter_map(|o| {
-                kaspa_txscript::extract_script_pub_key_address(&o.script_public_key, prefix).ok()
-            })
-            .collect();
-        let children = api
-            .get_mempool_entries_by_addresses(output_addresses, true, false)
-            .await
-            .map_err(|e| anyhow!("couldn't check the mempool for its children: {e}"))?;
-        if children
-            .iter()
-            .flat_map(|e| e.sending.iter().chain(&e.receiving))
-            .flat_map(|e| &e.transaction.inputs)
-            .any(|i| i.previous_outpoint.transaction_id == id)
-        {
-            bail!(
-                "a transaction in the mempool spends this one's outputs (a batch's next step): \
-                 replacing it would drop that one too; speed up the last transaction instead"
-            );
-        }
-        // The account's addresses, the change chain apart.
-        let (addresses, change): (Vec<Address>, HashSet<String>) = {
-            let app = self.app.read().await;
-            let view = app
-                .wallets
-                .open
-                .get(file)
-                .and_then(|w| w.account(&acc.id().to_string()))
-                .ok_or_else(|| anyhow!("no such account in this wallet"))?;
-            (
-                view.addresses
-                    .iter()
-                    .filter_map(|r| Address::try_from(r.address.as_str()).ok())
-                    .collect(),
-                view.addresses
-                    .iter()
-                    .filter(|r| r.chain == Chain::Change)
-                    .map(|r| r.address.clone())
-                    .collect(),
-            )
-        };
-        let wanted: HashSet<(String, u32)> = tx
-            .inputs
-            .iter()
-            .map(|i| {
-                (
-                    i.previous_outpoint.transaction_id.to_string(),
-                    i.previous_outpoint.index,
-                )
-            })
-            .collect();
-        let entries: Vec<UtxoEntryReference> = api
-            .get_utxos_by_addresses(addresses)
-            .await
-            .map_err(err)?
-            .into_iter()
-            .map(UtxoEntryReference::from)
-            .filter(|u| {
-                wanted.contains(&(
-                    u.utxo.outpoint.transaction_id().to_string(),
-                    u.utxo.outpoint.index(),
-                ))
-            })
-            .collect();
-        if entries.len() != wanted.len() {
-            bail!(
-                "not every input of the transaction is this account's: it can't be replaced from here"
-            );
-        }
-        let mut payments = Vec::new();
-        let mut change_address = None;
-        for o in &tx.outputs {
-            let address =
-                kaspa_txscript::extract_script_pub_key_address(&o.script_public_key, prefix)
-                    .map_err(|e| anyhow!("an output: {e}"))?;
-            if change.contains(&address.to_string()) && change_address.is_none() {
-                change_address = Some(address);
-            } else {
-                payments.push(PaymentOutput::new(address, o.value));
-            }
-        }
-        let shown_payments: Vec<(String, u64)> = payments
-            .iter()
-            .map(|p| (p.address.to_string(), p.amount))
-            .collect();
-        let destination = if payments.is_empty() {
-            PaymentDestination::Change
-        } else {
-            PaymentOutputs { outputs: payments }.into()
-        };
-        let fees = fees_for(&destination, 0)?;
-        let change_address = match change_address {
-            Some(a) => a,
-            None => acc.change_address().map_err(err)?,
-        };
-        let signer = match &secrets {
-            Some((wallet_secret, payment_secret)) => {
-                let keydata = acc
-                    .prv_key_data(wallet_secret.clone())
-                    .await
-                    .map_err(|e| anyhow!("{e}"))?;
-                Some(
-                    Arc::new(Signer::new(acc.clone(), keydata, payment_secret.clone()))
-                        as Arc<dyn kaspa_wallet_core::tx::SignerT>,
-                )
-            }
-            None => None,
-        };
-        let settings = GeneratorSettings::try_new_with_iterator(
-            handle.network,
-            Box::new(entries.into_iter()),
-            None,
-            change_address,
-            acc.sig_op_count(),
-            acc.minimum_signatures(),
-            destination,
-            Some(fee_rate),
-            fees,
-            (!tx.payload.is_empty()).then(|| tx.payload.clone()),
-            None,
-        )
-        .map_err(err)?;
-        let generator = Generator::try_new(settings, signer, None).map_err(err)?;
-        let mut stream = generator.stream();
-        let mut generated = Vec::new();
-        while let Some(t) = stream.try_next().await.map_err(err)? {
-            generated.push(t);
-        }
-        let [replacement] = generated.as_slice() else {
-            bail!("at this fee rate the replacement needs more than one transaction");
-        };
-        let new_fees = replacement.fees();
-        if new_fees <= old_fees {
-            bail!(
-                "at {fee_rate} sompi/gram the fees ({}) aren't above the original's ({}): pick a higher rate",
-                crate::format::format_sompi_exact(new_fees as i64),
-                crate::format::format_sompi_exact(old_fees as i64)
-            );
-        }
-        let quote = SpeedUpQuote {
-            old_fees,
-            new_fees,
-            payments: shown_payments,
-        };
-        if secrets.is_none() {
-            return Ok((quote, None));
-        }
-        match &expected {
-            Some(e) if e.new_fees != quote.new_fees => bail!(
-                "the replacement's fees changed since they were shown ({} KAS now); review them again",
-                crate::format::format_sompi_exact(new_fees as i64)
-            ),
-            Some(e) if e.payments != quote.payments => {
-                bail!("the replacement's payments changed since they were shown; review them again")
-            }
-            Some(_) => {}
-            None => bail!("work out the replacement's fees before signing it"),
-        }
-        replacement.try_sign().map_err(err)?;
-        let response = api
-            .submit_transaction_replacement(replacement.rpc_transaction())
-            .await
-            .map_err(|e| anyhow!("the node refused the replacement: {e}"))?;
-        tracing::info!(file, "transaction replaced");
-        // The SDK still counts the replaced transaction as outgoing: scan the account
-        // again so its balance follows the node.
-        if let Err(e) = acc.clone().scan(None, None).await {
-            tracing::debug!("rescan after a replacement: {e}");
-        }
-        self.refresh(file).await;
-        Ok((quote, Some(response.transaction_id.to_string())))
-    }
-
-    // ---- privacy ----
-
-    /// What a send's transactions reveal: the addresses its inputs link, and how its
-    /// change stands out in the final transaction.
-    async fn privacy_report(
-        &self,
-        file: &str,
-        handle: &Handle,
-        acc: &Arc<dyn Account>,
-        draft: &SendDraft,
-        run: &Generated,
-    ) -> PrivacyReport {
-        let prefix = Prefix::from(handle.network);
-        let ours: HashSet<&Outpoint> = run.inputs.iter().collect();
-        let mut input_addresses: BTreeSet<String> = BTreeSet::new();
-        let mut input_version = None;
-        for t in &run.transactions {
-            for u in t.utxo_entries().values() {
-                if ours.contains(&outpoint_of(u))
-                    && let Some(a) = &u.utxo.address
-                {
-                    input_version.get_or_insert(a.version as u8);
-                    input_addresses.insert(a.to_string());
-                }
-            }
-        }
-        let input_addresses: Vec<String> = input_addresses.into_iter().collect();
-        let used: HashSet<String> = {
-            let app = self.app.read().await;
-            app.wallets
-                .open
-                .get(file)
-                .map(|w| {
-                    w.accounts
-                        .iter()
-                        .flat_map(|a| a.addresses.iter().filter(|r| r.used))
-                        .map(|r| r.address.clone())
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let change_address = acc.change_address().ok().map(|a| a.to_string());
-        let outputs: Vec<(String, u64, u8)> = run
-            .transactions
-            .last()
-            .map(|t| {
-                t.transaction()
-                    .outputs
-                    .iter()
-                    .filter_map(|o| {
-                        kaspa_txscript::extract_script_pub_key_address(&o.script_public_key, prefix)
-                            .ok()
-                            .map(|a| (a.to_string(), o.value, a.version as u8))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let store = self
-            .index
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|w| w.upgrade());
-        let (already_linked, known) = match store {
-            Some(store) => {
-                let inputs = input_addresses.clone();
-                let payments: Vec<String> = outputs
-                    .iter()
-                    .filter(|(a, ..)| Some(a) != change_address.as_ref())
-                    .map(|(a, ..)| a.clone())
-                    .collect();
-                tokio::task::spawn_blocking(move || -> Result<(Option<bool>, HashSet<String>)> {
-                    let ks = store.clusters();
-                    let mut roots = HashSet::new();
-                    let mut all_known = true;
-                    for a in &inputs {
-                        match store.lookup(a)? {
-                            Some(id) => {
-                                roots.insert(crate::index::cluster::root_of(ks, id)?);
-                            }
-                            None => all_known = false,
-                        }
-                    }
-                    let mut known = HashSet::new();
-                    for a in payments {
-                        if store.lookup(&a)?.is_some() {
-                            known.insert(a);
-                        }
-                    }
-                    Ok((Some(all_known && roots.len() <= 1), known))
-                })
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or((None, HashSet::new()))
-            }
-            None => (None, HashSet::new()),
-        };
-        let change = if matches!(draft.target, SendTarget::Consolidate) {
-            None
-        } else {
-            let facts: Vec<OutputFacts> = outputs
-                .into_iter()
-                .map(|(address, amount, version)| {
-                    let is_change = Some(&address) == change_address.as_ref();
-                    // Ours: fresh unless used. A payment's: from the index when there is
-                    // one; without, never treated as fresher than the change.
-                    let fresh = if is_change {
-                        !used.contains(&address)
-                    } else {
-                        already_linked.is_some() && !known.contains(&address)
-                    };
-                    OutputFacts {
-                        address,
-                        amount,
-                        version,
-                        fresh,
-                        is_change,
-                    }
-                })
-                .collect();
-            change_exposure(input_version, &facts)
-        };
-        PrivacyReport {
-            input_addresses: input_addresses.clone(),
-            already_linked: (input_addresses.len() > 1)
-                .then_some(already_linked)
-                .flatten(),
-            change,
-        }
     }
 }
 
@@ -4533,7 +3717,7 @@ mod tests {
         assert!(s.refusal().is_none());
         let external: Vec<_> = s.external_outputs().collect();
         assert_eq!(external.len(), 1);
-        assert_eq!(external[0].address, to.to_string());
+        assert_eq!(external[0].address, Some(to.to_string()));
         assert_eq!(external[0].amount, 300_000_000);
         assert!(s.transactions[0].outputs.iter().any(|o| o.own));
         // A round trip through the text form reads the same.

@@ -466,6 +466,36 @@ pub fn clean_text(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// `text` with every Kaspa address cut to its prefix and first four characters, for a
+/// log line at `warn` or above: an error may quote the address it was about (a
+/// destination on the wrong network, an output outside the account), and addresses are
+/// logged only at `debug`/`trace`.
+pub fn redact_addresses(text: &str) -> String {
+    const PREFIXES: [&str; 4] = ["kaspatest:", "kaspasim:", "kaspadev:", "kaspa:"];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    'scan: while !rest.is_empty() {
+        for prefix in PREFIXES {
+            if let Some(after) = rest.strip_prefix(prefix) {
+                let body = after
+                    .find(|c: char| !c.is_ascii_alphanumeric())
+                    .unwrap_or(after.len());
+                if body >= 8 {
+                    out.push_str(prefix);
+                    out.push_str(&after[..4]);
+                    out.push('…');
+                    rest = &after[body..];
+                    continue 'scan;
+                }
+            }
+        }
+        let c = rest.chars().next().unwrap();
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -756,5 +786,20 @@ mod tests {
         assert_eq!(format_sompi_exact(150_000_000), "1.5");
         assert_eq!(format_sompi_exact(1), "0.00000001");
         assert_eq!(format_sompi_exact(-200_000_000), "-2");
+    }
+
+    #[test]
+    fn redact_addresses_keeps_only_a_prefix() {
+        let a = format!("kaspa:{}", "q".repeat(61));
+        let t = format!("kaspatest:{}", "p".repeat(63));
+        assert_eq!(
+            redact_addresses(&format!(
+                "{a} is a kaspa address, but the wallet is on testnet-10 ({t})"
+            )),
+            "kaspa:qqqq… is a kaspa address, but the wallet is on testnet-10 (kaspatest:pppp…)"
+        );
+        // Plain words and short tokens are left alone.
+        assert_eq!(redact_addresses("the kaspa: network"), "the kaspa: network");
+        assert_eq!(redact_addresses("no address here"), "no address here");
     }
 }

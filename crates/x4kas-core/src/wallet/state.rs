@@ -322,8 +322,15 @@ pub struct HistoryRow {
     pub fees: Option<u64>,
     pub block_daa_score: u64,
     pub time_ms: Option<u64>,
-    /// The outputs' addresses (incoming) or the payment's destinations (outgoing).
+    /// Where the funds arrived (incoming, and a transfer from another account: this
+    /// account's UTXOs) or the transaction's output addresses (outgoing: the destinations
+    /// and the change). Each once.
     pub addresses: Vec<String>,
+    /// Not mature yet by the node's DAA score (unknown without one: false). Maturity is
+    /// counted from the block the wallet stamped the record with, so for an outgoing
+    /// transaction this says nothing about whether the node accepted it: only the
+    /// mempool does (`WalletRegistry::speed_up`).
+    pub pending: bool,
     /// The wallet's label for the transaction.
     pub label: Option<String>,
 }
@@ -461,6 +468,9 @@ pub struct WalletNotice {
     pub account: Option<String>,
     pub text: String,
     pub txid: Option<String>,
+    /// The request this notice answers (`WalletCommand::Tagged`), so a dialog waiting
+    /// for its own request never takes another's "done" or failure for it.
+    pub request: Option<u64>,
 }
 
 impl WalletNotice {
@@ -473,6 +483,7 @@ impl WalletNotice {
             account: None,
             text: text.into(),
             txid: None,
+            request: None,
         }
     }
 }
@@ -494,6 +505,11 @@ pub struct FeeRates {
     pub low: f64,
     pub normal: f64,
     pub priority: f64,
+    /// The node's estimated inclusion time at each rate, in seconds; `None` for a level
+    /// the node gave no bucket for (its rate then falls back to the next cheaper one).
+    pub low_seconds: Option<f64>,
+    pub normal_seconds: Option<f64>,
+    pub priority_seconds: Option<f64>,
 }
 
 /// The `WalletsState::busy` key of an operation on no wallet in particular.

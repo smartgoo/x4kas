@@ -36,6 +36,7 @@ pub const NON_STANDARD: &str = "(non-standard script)";
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PskbTransaction {
     pub inputs: usize,
+    /// Inputs carrying every signature their script needs (see [`signatures_needed`]).
     pub signed_inputs: usize,
     pub input_total: u64,
     pub outputs: Vec<PskbOutput>,
@@ -54,7 +55,8 @@ impl PskbTransaction {
 pub struct PskbSummary {
     pub transactions: Vec<PskbTransaction>,
     pub inputs: usize,
-    /// Inputs that carry at least one signature.
+    /// Inputs carrying every signature their script needs: one, or a multisig redeem
+    /// script's threshold (see [`signatures_needed`]).
     pub signed_inputs: usize,
     /// Inputs spending an address that isn't the account's.
     pub foreign_inputs: usize,
@@ -131,7 +133,7 @@ pub fn summarize(
         }
         for input in &inner.inputs {
             t.inputs += 1;
-            if !input.partial_sigs.is_empty() {
+            if input.partial_sigs.len() >= signatures_needed(input.redeem_script.as_deref()) {
                 t.signed_inputs += 1;
             }
             if input.sighash_type.to_u8() != SIG_HASH_ALL.to_u8() {
@@ -196,6 +198,23 @@ pub fn summarize(
     Ok(s)
 }
 
+/// How many signatures an input needs: a multisig redeem script's threshold (`OP_m
+/// <keys…> OP_n OP_CHECKMULTISIG[ECDSA]`, as `kaspa_txscript::multisig_redeem_script`
+/// builds it), else one. A bundle signed by one cosigner of a 2-of-3 account isn't
+/// signed; the node would refuse its transactions, a batch's first one already out.
+pub fn signatures_needed(redeem_script: Option<&[u8]>) -> usize {
+    use kaspa_txscript::opcodes::codes::{Op16, OpCheckMultiSig, OpCheckMultiSigECDSA, OpTrue};
+    match redeem_script {
+        Some([first, .., last])
+            if (OpTrue..=Op16).contains(first)
+                && (*last == OpCheckMultiSig || *last == OpCheckMultiSigECDSA) =>
+        {
+            usize::from(first - OpTrue + 1)
+        }
+        _ => 1,
+    }
+}
+
 /// An unsigned bundle of the generator's transactions.
 pub fn from_pending(transactions: &[PendingTransaction]) -> Result<Bundle> {
     let mut bundle = Bundle::new();
@@ -207,4 +226,21 @@ pub fn from_pending(transactions: &[PendingTransaction]) -> Result<Bundle> {
         bundle.add_pskt(PSKT::<Signer>::from(inner));
     }
     Ok(bundle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_multisig_redeem_script_needs_its_threshold() {
+        let keys = [[1u8; 32], [2u8; 32], [3u8; 32]];
+        let script = kaspa_txscript::multisig_redeem_script(keys.iter(), 2).unwrap();
+        assert_eq!(signatures_needed(Some(&script)), 2);
+        let ecdsa = kaspa_txscript::multisig_redeem_script_ecdsa([[4u8; 33]].iter(), 1).unwrap();
+        assert_eq!(signatures_needed(Some(&ecdsa)), 1);
+        assert_eq!(signatures_needed(None), 1);
+        assert_eq!(signatures_needed(Some(&[])), 1);
+        assert_eq!(signatures_needed(Some(&[0x51])), 1);
+    }
 }

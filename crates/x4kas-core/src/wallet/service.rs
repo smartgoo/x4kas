@@ -1159,10 +1159,7 @@ impl WalletRegistry {
                 let mut app = self.app.write().await;
                 app.wallets.push_notice(WalletNotice::new(
                     NoticeLevel::Done,
-                    format!(
-                        "Closed `{file}`: it was opened on {}; open it again on this network",
-                        handle.network
-                    ),
+                    format!("Closed wallet `{file}` due to network switch."),
                 ));
                 app.mark_dirty();
                 continue;
@@ -1743,7 +1740,7 @@ impl WalletRegistry {
     /// empty set: sending then would spend what the user froze.
     fn frozen(&self, file: &str, account: &str) -> Result<BTreeSet<Outpoint>> {
         CoinFile::load(&CoinFile::path(&self.folder, file))
-            .map(|f| f.frozen(account))
+            .and_then(|f| f.frozen(account))
             .map_err(|e| {
                 tracing::warn!(file, "coin file: {e:#}");
                 anyhow!(
@@ -1770,20 +1767,27 @@ impl WalletRegistry {
             .try_rpc_api()
             .ok_or_else(|| anyhow!("not connected"))?;
         let estimate = api.get_fee_estimate().await.map_err(err)?;
-        let low = estimate
+        let priority = &estimate.priority_bucket;
+        // A level the node gave no bucket for falls back to the next cheaper rate, but
+        // never to another bucket's inclusion time: that would promise the fastest
+        // inclusion for the cheapest fee.
+        let (low, low_seconds) = estimate
             .low_buckets
             .first()
-            .map(|b| b.feerate)
-            .unwrap_or(1.0);
-        let normal = estimate
+            .map(|b| (b.feerate, Some(b.estimated_seconds)))
+            .unwrap_or((1.0, None));
+        let (normal, normal_seconds) = estimate
             .normal_buckets
             .first()
-            .map(|b| b.feerate)
-            .unwrap_or(low);
+            .map(|b| (b.feerate, Some(b.estimated_seconds)))
+            .unwrap_or((low, None));
         Ok(FeeRates {
             low,
             normal,
-            priority: estimate.priority_bucket.feerate,
+            priority: priority.feerate,
+            low_seconds,
+            normal_seconds,
+            priority_seconds: Some(priority.estimated_seconds),
         })
     }
 
@@ -2204,7 +2208,12 @@ impl WalletRegistry {
                 .await
         })
         .await;
-        if sent.as_ref().is_ok_and(|r| !r.txids.is_empty()) {
+        // Only the batch's final transaction pays the destinations: a batch stopped
+        // before it paid nobody, and the addresses stay unknown to the warning.
+        if sent
+            .as_ref()
+            .is_ok_and(|r| !r.txids.is_empty() && r.error.is_none())
+        {
             let paid = generated.payments.iter().map(|(a, _)| a.clone()).collect();
             self.remember_paid(file, &handle, paid).await;
         }
@@ -2401,11 +2410,13 @@ impl WalletRegistry {
             .await
             .map_err(err)?;
         let meta = WalletMeta::load(&WalletMeta::path(&self.folder, file)).unwrap_or_default();
+        let daa = handle.wallet.current_daa_score();
+        let prefix = Prefix::from(handle.network);
         let rows = range
             .transactions
             .iter()
             .map(|r| {
-                let mut row = history_row(r);
+                let mut row = history_row(r, daa, prefix);
                 row.label = meta
                     .labels
                     .get(LabelKind::Transaction, &row.txid)
@@ -2651,7 +2662,11 @@ impl WalletRegistry {
         let mut prune: Vec<(String, Vec<Outpoint>)> = Vec::new();
         for acc in wallet.active_accounts().collect() {
             let id = acc.id().to_string();
-            let frozen = coin_file.frozen(&id);
+            // A malformed entry shows nothing frozen here; a send is refused by `frozen`.
+            let frozen = coin_file.frozen(&id).unwrap_or_else(|e| {
+                tracing::warn!(file, "coin file: {e:#}");
+                BTreeSet::new()
+            });
             let mut view = account_view(&acc);
             let mut positions: HashMap<String, (Chain, u32)> = HashMap::new();
             for row in &view.addresses {
@@ -2923,9 +2938,9 @@ impl WalletRegistry {
     }
 
     async fn notice(&self, file: &str, record: &TransactionRecord) {
-        let row = history_row(record);
-        let amount = crate::format::format_sompi_exact(row.value as i64);
-        let text = match row.kind {
+        let kind = history_kind(record);
+        let amount = crate::format::format_sompi_exact(record.value() as i64);
+        let text = match kind {
             k if k.is_incoming() => format!("Received {amount} KAS"),
             HistoryKind::Outgoing | HistoryKind::TransferOut => format!("Sent {amount} KAS"),
             HistoryKind::Reorg => format!("Reorg: {amount} KAS returned"),
@@ -2953,14 +2968,15 @@ impl WalletRegistry {
             Some(a) => format!("{wallet_name} / {a}: {text}"),
             None => format!("{wallet_name}: {text}"),
         };
-        tracing::info!(file, "wallet: {}", row.kind.label());
+        tracing::info!(file, "wallet: {}", kind.label());
         app.wallets.push_notice(WalletNotice {
             seq: 0,
             level: NoticeLevel::Activity,
             wallet: file.to_string(),
             account,
             text,
-            txid: Some(row.txid),
+            txid: Some(record.id().to_string()),
+            request: None,
         });
         app.mark_dirty();
     }
@@ -3178,8 +3194,9 @@ fn derivation_base(kind: &str, account_index: u64, cosigner: u32, ty: AddressTyp
     }
 }
 
-fn history_row(r: &TransactionRecord) -> HistoryRow {
-    let kind = match r.kind() {
+/// A record's kind as the history shows it.
+fn history_kind(r: &TransactionRecord) -> HistoryKind {
+    match r.kind() {
         TransactionKind::Reorg => HistoryKind::Reorg,
         TransactionKind::Stasis => HistoryKind::Stasis,
         TransactionKind::Batch => HistoryKind::Batch,
@@ -3189,26 +3206,59 @@ fn history_row(r: &TransactionRecord) -> HistoryRow {
         TransactionKind::External => HistoryKind::External,
         TransactionKind::TransferIncoming => HistoryKind::TransferIn,
         TransactionKind::TransferOutgoing => HistoryKind::TransferOut,
-    };
+    }
+}
+
+/// A history record as a row: `daa` (the node's current DAA score, if known) decides
+/// whether it is still pending, `prefix` reads an outgoing transaction's output addresses.
+fn history_row(r: &TransactionRecord, daa: Option<u64>, prefix: Prefix) -> HistoryRow {
+    let kind = history_kind(r);
+    let received =
+        |utxo_entries: &[kaspa_wallet_core::storage::transaction::UtxoRecord]| -> Vec<String> {
+            utxo_entries
+                .iter()
+                .filter_map(|u| u.address.as_ref().map(|a| a.to_string()))
+                .collect()
+        };
     let (fees, addresses) = match r.transaction_data() {
         TransactionData::Reorg { utxo_entries, .. }
         | TransactionData::Incoming { utxo_entries, .. }
         | TransactionData::Stasis { utxo_entries, .. }
-        | TransactionData::External { utxo_entries, .. } => (
-            None,
-            utxo_entries
+        | TransactionData::External { utxo_entries, .. } => (None, received(utxo_entries)),
+        // A transfer from another account of the wallet: where it arrived (its UTXOs),
+        // not the sending account's outputs, which hold that account's change too.
+        TransactionData::TransferIncoming {
+            fees, utxo_entries, ..
+        } => (Some(*fees), received(utxo_entries)),
+        TransactionData::Batch {
+            fees, transaction, ..
+        }
+        | TransactionData::Outgoing {
+            fees, transaction, ..
+        }
+        | TransactionData::TransferOutgoing {
+            fees, transaction, ..
+        } => (
+            Some(*fees),
+            transaction
+                .outputs
                 .iter()
-                .filter_map(|u| u.address.as_ref().map(|a| a.to_string()))
+                .filter_map(|o| {
+                    kaspa_txscript::extract_script_pub_key_address(&o.script_public_key, prefix)
+                        .ok()
+                        .map(|a| a.to_string())
+                })
                 .collect(),
         ),
-        TransactionData::Batch { fees, .. }
-        | TransactionData::Outgoing { fees, .. }
-        | TransactionData::TransferIncoming { fees, .. }
-        | TransactionData::TransferOutgoing { fees, .. } => (Some(*fees), Vec::new()),
         TransactionData::Change { .. } => (None, Vec::new()),
     };
-    let mut addresses: Vec<String> = addresses;
-    addresses.dedup();
+    let mut seen = HashSet::new();
+    let addresses: Vec<String> = addresses
+        .into_iter()
+        .filter(|a| seen.insert(a.clone()))
+        .collect();
+    let pending = daa
+        .is_some_and(|daa| matches!(r.maturity(daa), kaspa_wallet_core::utxo::Maturity::Pending));
     HistoryRow {
         txid: r.id().to_string(),
         kind,
@@ -3217,6 +3267,7 @@ fn history_row(r: &TransactionRecord) -> HistoryRow {
         block_daa_score: r.block_daa_score(),
         time_ms: r.unixtime_msec(),
         addresses,
+        pending,
         label: None,
     }
 }

@@ -38,11 +38,23 @@ impl CoinFile {
         }
     }
 
-    pub fn frozen(&self, account: &str) -> BTreeSet<Outpoint> {
+    /// An account's frozen outpoints. An entry that doesn't read as `txid:index` is an
+    /// error, never skipped: a coin silently dropped from the set is one automatic
+    /// selection spends although the user froze it.
+    pub fn frozen(&self, account: &str) -> Result<BTreeSet<Outpoint>> {
         self.accounts
             .get(account)
-            .map(|a| a.frozen.iter().filter_map(|s| s.parse().ok()).collect())
-            .unwrap_or_default()
+            .map(|a| {
+                a.frozen
+                    .iter()
+                    .map(|s| {
+                        s.parse().map_err(|e: String| {
+                            anyhow::anyhow!("a frozen entry of account {account} is malformed: {e}")
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(|| Ok(BTreeSet::new()))
     }
 
     /// Freeze (or unfreeze) outpoints of an account.
@@ -141,11 +153,25 @@ mod tests {
         let path = CoinFile::path(dir.path(), "w");
         CoinFile::update_file(&path, |f| f.set_frozen("acc", &[op(0), op(1)], true)).unwrap();
         let file = CoinFile::load(&path).unwrap();
-        assert_eq!(file.frozen("acc").len(), 2);
+        assert_eq!(file.frozen("acc").unwrap().len(), 2);
         CoinFile::update_file(&path, |f| f.set_frozen("acc", &[op(0)], false)).unwrap();
         let file = CoinFile::load(&path).unwrap();
-        assert_eq!(file.frozen("acc"), [op(1)].into_iter().collect());
-        assert!(file.frozen("other").is_empty());
+        assert_eq!(file.frozen("acc").unwrap(), [op(1)].into_iter().collect());
+        assert!(file.frozen("other").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_malformed_frozen_entry_is_an_error_not_a_thawed_coin() {
+        let text = format!(
+            "[accounts.acc]\nfrozen = [\"{}:0\", \"{}:1x\"]\n",
+            "cd".repeat(32),
+            "cd".repeat(32)
+        );
+        let file: CoinFile = toml::from_str(&text).unwrap();
+        let err = file.frozen("acc").unwrap_err().to_string();
+        assert!(err.contains("malformed"), "{err}");
+        // Another account's entries are read on their own.
+        assert!(file.frozen("other").unwrap().is_empty());
     }
 
     #[test]

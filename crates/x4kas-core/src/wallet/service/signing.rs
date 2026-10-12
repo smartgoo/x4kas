@@ -213,27 +213,31 @@ impl WalletRegistry {
         }
         let change = acc.change_address().map_err(err)?;
         let total = bundle.0.len();
-        let mut txids = Vec::new();
-        let mut error = None;
+        // Every transaction is finalized before any is submitted: one that can't be
+        // finalized stops the broadcast with nothing out, not after a batch's first.
+        let mut pending = Vec::with_capacity(total);
         for (i, inner) in bundle.iter().cloned().enumerate() {
-            let submitted = async {
-                let pskt = PSKT::<Creator>::from(inner)
-                    .constructor()
-                    .updater()
-                    .signer()
-                    .finalizer();
-                let finalized =
-                    finalize_pskt_one_or_more_sig_and_redeem_script(pskt).map_err(err)?;
-                let pending = pskt_to_pending_transaction(
+            let pskt = PSKT::<Creator>::from(inner)
+                .constructor()
+                .updater()
+                .signer()
+                .finalizer();
+            let finalized = finalize_pskt_one_or_more_sig_and_redeem_script(pskt)
+                .map_err(|e| anyhow!("transaction {} of {total} can't be finalized: {e}", i + 1))?;
+            pending.push(
+                pskt_to_pending_transaction(
                     finalized,
                     handle.network,
                     change.clone(),
                     Some(acc.utxo_context().clone()),
                 )
-                .map_err(err)?;
-                pending.try_submit(&rpc).await.map_err(err)
-            }
-            .await;
+                .map_err(|e| anyhow!("transaction {} of {total}: {e}", i + 1))?,
+            );
+        }
+        let mut txids = Vec::new();
+        let mut error = None;
+        for (i, tx) in pending.into_iter().enumerate() {
+            let submitted = tx.try_submit(&rpc).await.map_err(err);
             match submitted {
                 Ok(id) => txids.push(id.to_string()),
                 Err(e) => {
@@ -248,7 +252,8 @@ impl WalletRegistry {
                 file,
                 submitted = txids.len(),
                 total,
-                "PSKB broadcast stopped: {e}"
+                "PSKB broadcast stopped: {}",
+                crate::format::redact_addresses(e)
             ),
         }
         let paid = summary

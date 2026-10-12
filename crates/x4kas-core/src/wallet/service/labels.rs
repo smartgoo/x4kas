@@ -29,7 +29,7 @@ impl WalletRegistry {
         let mut frozen = Vec::new();
         let mut accounts = Vec::new();
         for acc in handle.wallet.active_accounts().collect() {
-            frozen.extend(coins.frozen(&acc.id().to_string()));
+            frozen.extend(coins.frozen(&acc.id().to_string())?);
             let view = account_view(&acc);
             let name = view.display_name();
             for x in view.xpub {
@@ -126,7 +126,13 @@ impl WalletRegistry {
             .await
             .map_err(err)?;
         let meta = WalletMeta::load(&WalletMeta::path(&self.folder, file)).unwrap_or_default();
-        let mut rows: Vec<HistoryRow> = range.transactions.iter().map(|r| history_row(r)).collect();
+        let daa = handle.wallet.current_daa_score();
+        let prefix = Prefix::from(handle.network);
+        let mut rows: Vec<HistoryRow> = range
+            .transactions
+            .iter()
+            .map(|r| history_row(r, daa, prefix))
+            .collect();
         rows.sort_by(|a, b| {
             a.time_ms
                 .cmp(&b.time_ms)

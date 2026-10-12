@@ -89,7 +89,8 @@ impl WalletRegistry {
         {
             bail!(
                 "a transaction in the mempool spends this one's outputs (a batch's next step): \
-                 replacing it would drop that one too; speed up the last transaction instead"
+                 replacing it would drop that one too, so a batch can't be sped up from here \
+                 until its earlier transactions are accepted"
             );
         }
         // The account's addresses, the change chain apart.
@@ -137,8 +138,45 @@ impl WalletRegistry {
             })
             .collect();
         if entries.len() != wanted.len() {
+            // Inputs the node's UTXO set lacks: a batch's earlier transactions' outputs,
+            // still in the mempool, or coins spent or not the account's.
+            let found: HashSet<(String, u32)> = entries
+                .iter()
+                .map(|u| {
+                    (
+                        u.utxo.outpoint.transaction_id().to_string(),
+                        u.utxo.outpoint.index(),
+                    )
+                })
+                .collect();
+            let parents: HashSet<kaspa_consensus_core::tx::TransactionId> = tx
+                .inputs
+                .iter()
+                .filter(|i| {
+                    !found.contains(&(
+                        i.previous_outpoint.transaction_id.to_string(),
+                        i.previous_outpoint.index,
+                    ))
+                })
+                .map(|i| i.previous_outpoint.transaction_id)
+                .collect();
+            let mut in_mempool = false;
+            for parent in parents {
+                if api.get_mempool_entry(parent, false, false).await.is_ok() {
+                    in_mempool = true;
+                    break;
+                }
+            }
+            if in_mempool {
+                bail!(
+                    "the transaction spends outputs of a transaction still in the mempool (a \
+                     batch's earlier step), so it can't be replaced from here until that one \
+                     is accepted"
+                );
+            }
             bail!(
-                "not every input of the transaction is this account's: it can't be replaced from here"
+                "not every input of the transaction is in the node's UTXO set for this account \
+                 (spent, or not the account's): it can't be replaced from here"
             );
         }
         let mut payments = Vec::new();

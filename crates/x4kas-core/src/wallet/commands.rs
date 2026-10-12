@@ -13,6 +13,7 @@ use super::service::{CreateWallet, SendDraft, SendResult, WalletRegistry};
 use super::state::*;
 use super::{Secret, generate_mnemonic};
 use crate::app::App;
+use crate::format::redact_addresses;
 
 pub enum WalletCommand {
     /// List the wallet files again.
@@ -206,6 +207,13 @@ pub enum WalletCommand {
         /// The replacement the user was shown (fees and payments), when signing.
         expected: Option<SpeedUpQuote>,
     },
+    /// A command sent by a dialog waiting for its answer: the notice reporting its
+    /// outcome carries `request` (`WalletNotice::request`), so the dialog takes no
+    /// other command's "done" or failure for its own.
+    Tagged {
+        request: u64,
+        command: Box<WalletCommand>,
+    },
 }
 
 impl WalletCommand {
@@ -247,12 +255,14 @@ impl WalletCommand {
             WalletCommand::PskbSign { .. } => "PskbSign",
             WalletCommand::PskbBroadcast { .. } => "PskbBroadcast",
             WalletCommand::SpeedUp { .. } => "SpeedUp",
+            WalletCommand::Tagged { command, .. } => command.kind(),
         }
     }
 
     /// The wallet file the command acts on, if one.
     pub fn file(&self) -> Option<&str> {
         match self {
+            WalletCommand::Tagged { command, .. } => command.file(),
             WalletCommand::RefreshFiles
             | WalletCommand::GenerateMnemonic { .. }
             | WalletCommand::Discover { .. }
@@ -322,6 +332,7 @@ enum Awaited {
 impl WalletCommand {
     pub fn panic_cleanup(&self) -> PanicCleanup {
         let answer = match self {
+            WalletCommand::Tagged { command, .. } => return command.panic_cleanup(),
             WalletCommand::Send { .. } => Awaited::Send,
             WalletCommand::Estimate { .. } => Awaited::Estimate,
             WalletCommand::SpeedUp { .. } => Awaited::SpeedUp,
@@ -485,26 +496,52 @@ impl Drop for SendRunning<'_> {
     }
 }
 
-async fn fail(app: &Arc<RwLock<App>>, what: &str, e: anyhow::Error) {
-    tracing::warn!("wallet: {what}: {e:#}");
-    let mut app = app.write().await;
-    app.wallets.push_notice(WalletNotice::new(
-        NoticeLevel::Failed,
-        format!("{what}: {e:#}"),
-    ));
-    app.mark_dirty();
+/// Reports a command's outcome as a notice naming the wallet it acted on (empty for
+/// one on no wallet in particular), so a dialog waiting for its own request can tell
+/// the answer from another wallet's.
+struct Report<'a> {
+    app: &'a Arc<RwLock<App>>,
+    wallet: String,
+    /// The request's tag (`WalletCommand::Tagged`), put on every notice.
+    request: Option<u64>,
 }
 
-async fn done(app: &Arc<RwLock<App>>, notice: impl Into<String>) {
-    let mut app = app.write().await;
-    app.wallets
-        .push_notice(WalletNotice::new(NoticeLevel::Done, notice));
-    app.mark_dirty();
+impl Report<'_> {
+    fn new<'a>(app: &'a Arc<RwLock<App>>, file: Option<&str>, request: Option<u64>) -> Report<'a> {
+        Report {
+            app,
+            wallet: file.unwrap_or_default().to_string(),
+            request,
+        }
+    }
+
+    async fn push(&self, level: NoticeLevel, text: String) {
+        let mut app = self.app.write().await;
+        let mut notice = WalletNotice::new(level, text);
+        notice.wallet = self.wallet.clone();
+        notice.request = self.request;
+        app.wallets.push_notice(notice);
+        app.mark_dirty();
+    }
+
+    async fn fail(&self, what: &str, e: anyhow::Error) {
+        // The error may quote an address (a destination on the wrong network): only
+        // the debug line keeps it.
+        tracing::warn!("wallet: {what}: {}", redact_addresses(&format!("{e:#}")));
+        tracing::debug!("wallet: {what}: {e:#}");
+        self.push(NoticeLevel::Failed, format!("{what}: {e:#}"))
+            .await;
+    }
+
+    async fn done(&self, notice: impl Into<String>) {
+        self.push(NoticeLevel::Done, notice.into()).await;
+    }
 }
 
 async fn pskb_outcome(app: &Arc<RwLock<App>>, request: u64, result: anyhow::Result<PskbDone>) {
     if let Err(e) = &result {
-        tracing::warn!("wallet PSKB: {e:#}");
+        tracing::warn!("wallet PSKB: {}", redact_addresses(&format!("{e:#}")));
+        tracing::debug!("wallet PSKB: {e:#}");
     }
     let mut a = app.write().await;
     a.wallets.pskb = Some(PskbOutcome {
@@ -515,7 +552,7 @@ async fn pskb_outcome(app: &Arc<RwLock<App>>, request: u64, result: anyhow::Resu
 }
 
 /// Write an export under the exports folder; the notice says where.
-async fn export(app: &Arc<RwLock<App>>, path: PathBuf, text: anyhow::Result<String>, what: &str) {
+async fn export(report: &Report<'_>, path: PathBuf, text: anyhow::Result<String>, what: &str) {
     let written = match text {
         Ok(text) => {
             let p = path.clone();
@@ -529,9 +566,11 @@ async fn export(app: &Arc<RwLock<App>>, path: PathBuf, text: anyhow::Result<Stri
     match written {
         Ok(()) => {
             tracing::info!("wallet {what} exported");
-            done(app, format!("Exported the {what} to {}", path.display())).await
+            report
+                .done(format!("Exported the {what} to {}", path.display()))
+                .await
         }
-        Err(e) => fail(app, &format!("Couldn't export the {what}"), e).await,
+        Err(e) => report.fail(&format!("Couldn't export the {what}"), e).await,
     }
 }
 
@@ -542,7 +581,13 @@ pub async fn run(
     estimates: Arc<EstimateGenerations>,
     cmd: WalletCommand,
 ) {
+    let (request, cmd) = match cmd {
+        WalletCommand::Tagged { request, command } => (Some(request), *command),
+        cmd => (None, cmd),
+    };
+    let report = Report::new(&app, cmd.file(), request);
     match cmd {
+        WalletCommand::Tagged { .. } => unreachable!("a tagged command was unwrapped"),
         WalletCommand::RefreshFiles => reg.refresh_files().await,
         WalletCommand::GenerateMnemonic { request, words } => match generate_mnemonic(words) {
             Ok(phrase) => {
@@ -550,7 +595,7 @@ pub async fn run(
                 app.wallets.generated_mnemonic = Some(GeneratedMnemonic { request, phrase });
                 app.mark_dirty();
             }
-            Err(e) => fail(&app, "Couldn't make a mnemonic", e).await,
+            Err(e) => report.fail("Couldn't make a mnemonic", e).await,
         },
         WalletCommand::Discover {
             request,
@@ -590,30 +635,28 @@ pub async fn run(
             let title = args.title.clone();
             let result = while_busy(&app, NO_FILE, "Creating the wallet…", reg.create(args)).await;
             match result {
-                Ok(_) => done(&app, format!("Created the wallet “{title}”")).await,
-                Err(e) => fail(&app, "Couldn't create the wallet", e).await,
+                Ok(_) => report.done(format!("Created the wallet “{title}”")).await,
+                Err(e) => report.fail("Couldn't create the wallet", e).await,
             }
         }
         WalletCommand::ImportFile(path) => match reg.import_file(&path).await {
             Ok(file) => {
-                done(
-                    &app,
-                    format!("Imported `{file}`: open it with its password"),
-                )
-                .await
+                report
+                    .done(format!("Imported `{file}`: open it with its password"))
+                    .await
             }
-            Err(e) => fail(&app, "Couldn't import the wallet file", e).await,
+            Err(e) => report.fail("Couldn't import the wallet file", e).await,
         },
         WalletCommand::Open { file, secret } => {
             let result = while_busy(&app, &file, "Opening…", reg.open(&file, secret)).await;
             match result {
-                Ok(()) => done(&app, format!("Opened `{file}`")).await,
-                Err(e) => fail(&app, &format!("Couldn't open `{file}`"), e).await,
+                Ok(()) => report.done(format!("Opened `{file}`")).await,
+                Err(e) => report.fail(&format!("Couldn't open `{file}`"), e).await,
             }
         }
         WalletCommand::Close(file) => {
             if let Err(e) = reg.close(&file).await {
-                fail(&app, "Closing the wallet", e).await;
+                report.fail("Closing the wallet", e).await;
             }
         }
         WalletCommand::Rename {
@@ -621,24 +664,22 @@ pub async fn run(
             title,
             secret,
         } => match reg.rename_wallet(&file, &title, secret).await {
-            Ok(()) => done(&app, "Renamed the wallet").await,
-            Err(e) => fail(&app, "Couldn't rename the wallet", e).await,
+            Ok(()) => report.done("Renamed the wallet").await,
+            Err(e) => report.fail("Couldn't rename the wallet", e).await,
         },
         WalletCommand::ChangeSecret { file, old, new } => {
             match reg.change_secret(&file, old, new).await {
-                Ok(()) => done(&app, "Changed the wallet password").await,
-                Err(e) => fail(&app, "Couldn't change the password", e).await,
+                Ok(()) => report.done("Changed the wallet password").await,
+                Err(e) => report.fail("Couldn't change the password", e).await,
             }
         }
         WalletCommand::Delete(file) => match reg.delete(&file).await {
             Ok(()) => {
-                done(
-                    &app,
-                    format!("Moved `{file}` to the wallets folder's trash"),
-                )
-                .await
+                report
+                    .done(format!("Moved `{file}` to the wallets folder's trash"))
+                    .await
             }
-            Err(e) => fail(&app, "Couldn't delete the wallet", e).await,
+            Err(e) => report.fail("Couldn't delete the wallet", e).await,
         },
         WalletCommand::AddKey {
             file,
@@ -656,8 +697,8 @@ pub async fn run(
             )
             .await;
             match result {
-                Ok(()) => done(&app, "Added the key").await,
-                Err(e) => fail(&app, "Couldn't add the key", e).await,
+                Ok(()) => report.done("Added the key").await,
+                Err(e) => report.fail("Couldn't add the key", e).await,
             }
         }
         WalletCommand::CreateAccount {
@@ -674,9 +715,9 @@ pub async fn run(
                 let mut a = app.write().await;
                 a.wallets.selected_account.insert(file, id);
                 drop(a);
-                done(&app, "Created the account").await
+                report.done("Created the account").await
             }
-            Err(e) => fail(&app, "Couldn't create the account", e).await,
+            Err(e) => report.fail("Couldn't create the account", e).await,
         },
         WalletCommand::FindAccounts {
             file,
@@ -700,17 +741,15 @@ pub async fn run(
             .await;
             match result {
                 Ok(found) => {
-                    done(
-                        &app,
-                        format!(
+                    report
+                        .done(format!(
                             "{} (searched {})",
                             found.summary(),
                             found.discovery.searched()
-                        ),
-                    )
-                    .await
+                        ))
+                        .await
                 }
-                Err(e) => fail(&app, "Couldn't look for accounts", e).await,
+                Err(e) => report.fail("Couldn't look for accounts", e).await,
             }
         }
         WalletCommand::ImportXpub {
@@ -719,8 +758,8 @@ pub async fn run(
             name,
             xpub,
         } => match reg.import_xpub(&file, wallet_secret, name, xpub).await {
-            Ok(()) => done(&app, "Added the watch-only account").await,
-            Err(e) => fail(&app, "Couldn't add the watch-only account", e).await,
+            Ok(()) => report.done("Added the watch-only account").await,
+            Err(e) => report.fail("Couldn't add the watch-only account", e).await,
         },
         WalletCommand::RenameAccount {
             file,
@@ -728,16 +767,20 @@ pub async fn run(
             name,
             secret,
         } => match reg.rename_account(&file, &account, name, secret).await {
-            Ok(()) => done(&app, "Renamed the account").await,
-            Err(e) => fail(&app, "Couldn't rename the account", e).await,
+            Ok(()) => report.done("Renamed the account").await,
+            Err(e) => report.fail("Couldn't rename the account", e).await,
         },
         WalletCommand::NewAddress {
             file,
             account,
             chain,
         } => match reg.new_address(&file, &account, chain).await {
-            Ok(_) => done(&app, format!("Derived a new {} address", chain.label())).await,
-            Err(e) => fail(&app, "Couldn't derive an address", e).await,
+            Ok(_) => {
+                report
+                    .done(format!("Derived a new {} address", chain.label()))
+                    .await
+            }
+            Err(e) => report.fail("Couldn't derive an address", e).await,
         },
         WalletCommand::Rescan {
             file,
@@ -745,8 +788,8 @@ pub async fn run(
             window,
             depth,
         } => match reg.rescan(&file, &account, window, depth).await {
-            Ok(()) => done(&app, "Scan finished").await,
-            Err(e) => fail(&app, "The scan failed", e).await,
+            Ok(()) => report.done("Scan finished").await,
+            Err(e) => report.fail("The scan failed", e).await,
         },
         WalletCommand::Freeze {
             file,
@@ -758,13 +801,11 @@ pub async fn run(
             match reg.set_frozen(&file, &account, outpoints, frozen).await {
                 Ok(()) => {
                     let verb = if frozen { "Froze" } else { "Unfroze" };
-                    done(
-                        &app,
-                        format!("{verb} {n} UTXO{}", if n == 1 { "" } else { "s" }),
-                    )
-                    .await
+                    report
+                        .done(format!("{verb} {n} UTXO{}", if n == 1 { "" } else { "s" }))
+                        .await
                 }
-                Err(e) => fail(&app, "Couldn't save the freeze list", e).await,
+                Err(e) => report.fail("Couldn't save the freeze list", e).await,
             }
         }
         WalletCommand::Estimate {
@@ -838,7 +879,12 @@ pub async fn run(
                     amount,
                 },
                 Err(e) => {
-                    tracing::warn!(file, "wallet send failed: {e:#}");
+                    tracing::warn!(
+                        file,
+                        "wallet send failed: {}",
+                        redact_addresses(&format!("{e:#}"))
+                    );
+                    tracing::debug!(file, "wallet send failed: {e:#}");
                     SendStatus::Failed(format!("{e:#}"))
                 }
             };
@@ -910,8 +956,8 @@ pub async fn run(
         },
         WalletCommand::MarkBackedUp { file, key_id } => {
             match reg.mark_backed_up(&file, &key_id).await {
-                Ok(()) => done(&app, "Recovery phrase backed up").await,
-                Err(e) => fail(&app, "Couldn't save the backup mark", e).await,
+                Ok(()) => report.done("Recovery phrase backed up").await,
+                Err(e) => report.fail("Couldn't save the backup mark", e).await,
             }
         }
         WalletCommand::Settings(_) => {
@@ -946,7 +992,7 @@ pub async fn run(
             label,
         } => {
             if let Err(e) = reg.set_label(&file, kind, &key, &label).await {
-                fail(&app, "Couldn't save the label", e).await;
+                report.fail("Couldn't save the label", e).await;
             }
         }
         WalletCommand::ImportLabels { file, path } => {
@@ -958,8 +1004,8 @@ pub async fn run(
                 Err(e) => Err(e),
             };
             match result {
-                Ok(line) => done(&app, line).await,
-                Err(e) => fail(&app, "Couldn't import the labels", e).await,
+                Ok(line) => report.done(line).await,
+                Err(e) => report.fail("Couldn't import the labels", e).await,
             }
         }
         WalletCommand::ExportLabels(file) => {
@@ -969,7 +1015,7 @@ pub async fn run(
             )
             .with_extension("jsonl");
             let text = reg.export_bip329(&file).await;
-            export(&app, path, text, "labels (BIP329)").await;
+            export(&report, path, text, "labels (BIP329)").await;
         }
         WalletCommand::ExportHistory { file, account } => {
             let name = app
@@ -986,7 +1032,7 @@ pub async fn run(
                 crate::index::export::ExportFormat::Csv,
             );
             let text = reg.history_csv(&file, &account).await;
-            export(&app, path, text, "history").await;
+            export(&report, path, text, "history").await;
         }
         WalletCommand::SignMessage {
             request,
@@ -1103,7 +1149,12 @@ pub async fn run(
                     }
                     Err(e) => {
                         if submit {
-                            tracing::warn!(file, "wallet speed-up failed: {e:#}");
+                            tracing::warn!(
+                                file,
+                                "wallet speed-up failed: {}",
+                                redact_addresses(&format!("{e:#}"))
+                            );
+                            tracing::debug!(file, "wallet speed-up failed: {e:#}");
                         }
                         s.error = Some(format!("{e:#}"));
                     }

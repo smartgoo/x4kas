@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -172,22 +173,92 @@ pub enum ConnectionKind {
     Resolver,
 }
 
-/// The last-used connection choice, persisted at `~/.x4kas/connection.toml`.
+/// The last-used connection choice, persisted at `~/.x4kas/connection.toml`: the
+/// network picked last with its connection (`kind`, `url`), and the connection last
+/// used on each other network (`profiles`), so switching networks brings its own back.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConnectionSettings {
     pub kind: ConnectionKind,
     pub url: String,
     pub network: String,
+    /// By network; the current network's entry may be stale, `kind`/`url` are its own.
+    pub profiles: BTreeMap<String, ConnectionProfile>,
+}
+
+/// How the app connects on one network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectionProfile {
+    pub kind: ConnectionKind,
+    pub url: String,
+}
+
+impl Default for ConnectionProfile {
+    fn default() -> Self {
+        Self::for_network("mainnet")
+    }
+}
+
+impl ConnectionProfile {
+    /// A network never connected to: the resolver, with a local node's URL on the
+    /// network's default wRPC (Borsh) port ready in the URL field.
+    pub fn for_network(network: &str) -> Self {
+        Self {
+            kind: ConnectionKind::default(),
+            url: default_node_url(network),
+        }
+    }
+}
+
+/// A node on this machine at `network`'s default wRPC (Borsh) port.
+pub fn default_node_url(network: &str) -> String {
+    let port = network
+        .parse::<kaspa_consensus_core::network::NetworkId>()
+        .map(|id| id.network_type().default_borsh_rpc_port())
+        .unwrap_or(17110);
+    format!("ws://127.0.0.1:{port}")
 }
 
 impl Default for ConnectionSettings {
     fn default() -> Self {
+        let profile = ConnectionProfile::default();
         Self {
-            kind: ConnectionKind::default(),
-            url: "ws://127.0.0.1:17110".to_string(),
+            kind: profile.kind,
+            url: profile.url,
             network: "mainnet".to_string(),
+            profiles: BTreeMap::new(),
         }
+    }
+}
+
+impl ConnectionSettings {
+    /// The connection last used on `network` (the current one for the current network).
+    pub fn profile(&self, network: &str) -> ConnectionProfile {
+        if network == self.network {
+            return ConnectionProfile {
+                kind: self.kind,
+                url: self.url.clone(),
+            };
+        }
+        self.profiles
+            .get(network)
+            .cloned()
+            .unwrap_or_else(|| ConnectionProfile::for_network(network))
+    }
+
+    /// Makes `network` the current one: the current connection is kept as its
+    /// network's profile, and `network`'s own comes back.
+    pub fn switch_network(&mut self, network: &str) {
+        if network == self.network {
+            return;
+        }
+        let current = self.profile(&self.network);
+        self.profiles.insert(self.network.clone(), current);
+        let next = self.profile(network);
+        self.network = network.to_string();
+        self.kind = next.kind;
+        self.url = next.url;
     }
 }
 
@@ -253,12 +324,16 @@ impl ConnectionSettings {
         Ok(toml::from_str(&std::fs::read_to_string(&path)?)?)
     }
 
+    /// Saves, with the current connection as its network's profile too.
     pub fn save(&self) -> Result<()> {
+        let mut this = self.clone();
+        let current = this.profile(&this.network);
+        this.profiles.insert(this.network.clone(), current);
         let path = Self::path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&path, toml::to_string_pretty(self)?)?;
+        std::fs::write(&path, toml::to_string_pretty(&this)?)?;
         Ok(())
     }
 }
@@ -952,6 +1027,13 @@ mod tests {
             kind: ConnectionKind::Url,
             url: "ws://10.0.0.5:17210".to_string(),
             network: "testnet-10".to_string(),
+            profiles: BTreeMap::from([(
+                "mainnet".to_string(),
+                ConnectionProfile {
+                    kind: ConnectionKind::Resolver,
+                    url: "wss://node.example:443".to_string(),
+                },
+            )]),
         };
         let toml_str = toml::to_string_pretty(&settings).unwrap();
         assert!(toml_str.contains("kind = \"url\""));
@@ -965,5 +1047,37 @@ mod tests {
         assert_eq!(loaded.kind, ConnectionKind::Url);
         assert_eq!(loaded.url, ConnectionSettings::default().url);
         assert_eq!(loaded.network, "mainnet");
+        assert!(loaded.profiles.is_empty());
+    }
+
+    #[test]
+    fn connection_profiles_follow_the_network() {
+        let mut s = ConnectionSettings {
+            kind: ConnectionKind::Url,
+            url: "ws://10.0.0.5:17110".to_string(),
+            ..ConnectionSettings::default()
+        };
+        // A network never used: the resolver, a local node's URL on its port.
+        s.switch_network("testnet-10");
+        assert_eq!(s.network, "testnet-10");
+        assert_eq!(s.kind, ConnectionKind::Resolver);
+        assert_eq!(s.url, "ws://127.0.0.1:17210");
+        s.kind = ConnectionKind::Url;
+        s.url = "ws://10.0.0.6:17210".to_string();
+        // Back to mainnet brings its own, and testnet-10's is kept.
+        s.switch_network("mainnet");
+        assert_eq!(
+            (s.kind, s.url.as_str()),
+            (ConnectionKind::Url, "ws://10.0.0.5:17110")
+        );
+        assert_eq!(
+            s.profile("testnet-10"),
+            ConnectionProfile {
+                kind: ConnectionKind::Url,
+                url: "ws://10.0.0.6:17210".to_string(),
+            }
+        );
+        s.switch_network("mainnet");
+        assert_eq!(s.url, "ws://10.0.0.5:17110");
     }
 }

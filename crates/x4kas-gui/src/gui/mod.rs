@@ -84,9 +84,9 @@ pub fn run(
         ConnectionSettings::default()
     });
     let remote = args.url.clone().map(|url| {
+        settings.switch_network(&args.network);
         settings.kind = ConnectionKind::Url;
         settings.url = url.clone();
-        settings.network = args.network.clone();
         RemoteTarget {
             url: Some(url),
             network: args.network.clone(),

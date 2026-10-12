@@ -15,7 +15,7 @@ use tokio::sync::RwLock;
 use x4kas_core::app::App;
 use x4kas_core::controller::RemoteTarget;
 use x4kas_core::format::{
-    format_sompi_exact, format_usd_exact, parse_kas_to_sompi, sompi_to_usd, usd_to_sompi,
+    format_sompi_exact, format_usd_exact, parse_kas_to_sompi, parse_usd, sompi_to_usd, usd_to_sompi,
 };
 use x4kas_core::wallet::{
     AccountView, Chain, CoinControl, CreateWallet, GAP_LIMIT, LabelKind, OpenWalletView, Outpoint,
@@ -239,17 +239,22 @@ pub enum MessageCommand {
 pub enum PskbCommand {
     /// Make the unsigned bundle of a send (a watch-only account can); printed to stdout
     Create(SendArgs),
-    /// What a bundle does (a file, or - for stdin)
+    /// What a bundle does (a file, or - for stdin), its outputs marked as the
+    /// account's own or not
     Show {
-        #[arg(long)]
-        wallet: Option<String>,
+        #[command(flatten)]
+        target: Target,
         file: PathBuf,
     },
-    /// Sign a bundle with an account's keys (no node needed); printed to stdout
+    /// Sign a bundle with an account's keys (no node needed) after showing what it does
+    /// and asking; printed to stdout
     Sign {
         #[command(flatten)]
         target: Target,
         file: PathBuf,
+        /// Don't ask for confirmation
+        #[arg(long)]
+        yes: bool,
     },
     /// Submit a signed bundle's transactions
     Broadcast {
@@ -484,8 +489,10 @@ fn secret_from_env_or_prompt(var: &str, prompt: &str) -> Result<Secret> {
     Ok(Secret::from(s))
 }
 
-fn new_password() -> Result<Secret> {
-    if let Ok(v) = std::env::var("X4KAS_WALLET_SECRET") {
+/// A new password, typed twice, or from `X4KAS_WALLET_SECRET` when `from_env` (never
+/// for `passwd`, where the variable usually holds the old one).
+fn new_password(from_env: bool) -> Result<Secret> {
+    if from_env && let Ok(v) = std::env::var("X4KAS_WALLET_SECRET") {
         return Ok(Secret::from(v));
     }
     let a = rpassword::prompt_password("New wallet password: ")?;
@@ -577,6 +584,30 @@ fn confirm(question: &str) -> Result<bool> {
     std::io::stderr().flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
+}
+
+/// Ask on the terminal itself (`/dev/tty`), for a command whose stdin is data (a PSKB
+/// piped in): `false` without a terminal to ask on.
+fn confirm_on_tty(question: &str) -> Result<bool> {
+    use std::io::{BufRead, Write};
+    #[cfg(unix)]
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty");
+    #[cfg(windows)]
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("CONIN$");
+    let Ok(mut tty) = tty else {
+        bail!("no terminal to confirm on: pass --yes once you've checked the summary");
+    };
+    write!(tty, "{question} [y/N] ")?;
+    tty.flush()?;
+    let mut line = String::new();
+    std::io::BufReader::new(&tty).read_line(&mut line)?;
     Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
@@ -705,15 +736,18 @@ fn fee_rate(
         s => parse_amount(s)?,
     };
     let rate = if fees.priority {
-        rates.map(|r| r.priority)
+        // Never the minimum in place of the priority rate asked for.
+        Some(rates.map(|r| r.priority).ok_or_else(|| {
+            anyhow!("--priority needs the node's fee estimate, which it didn't give")
+        })?)
     } else {
         fees.fee_rate
     };
     Ok((rate, priority_fee))
 }
 
+/// Run a wallet command; `main` has called `init_storage`.
 pub async fn run(url: Option<&str>, network: &str, cmd: WalletCommand) -> Result<()> {
-    x4kas_core::wallet::init_storage()?;
     let s = Session::new(url, network);
     let result = run_in(&s, cmd).await;
     s.close().await;
@@ -752,16 +786,32 @@ async fn run_in(s: &Session, cmd: WalletCommand) -> Result<()> {
             let accounts = if discover {
                 s.connect().await?;
                 eprintln!("looking for funded accounts…");
-                let last = s
+                let found = s
                     .reg
-                    .discover(Secret::from(mnemonic.clone()), passphrase.clone(), 20, 5)
+                    .discover(
+                        Secret::from(mnemonic.clone()),
+                        passphrase.clone(),
+                        x4kas_core::wallet::DISCOVER_ADDRESSES,
+                        x4kas_core::wallet::DISCOVER_ACCOUNTS,
+                    )
                     .await?;
-                eprintln!("accounts 0..={last} will be created");
-                last + 1
+                eprintln!("searched {}", found.searched());
+                match found.last_used {
+                    Some(last) => {
+                        eprintln!("accounts 0..={last} will be created");
+                        last + 1
+                    }
+                    None => {
+                        eprintln!(
+                            "no used account found: account 0 will be created (add others with `account create --index`)"
+                        );
+                        1
+                    }
+                }
             } else {
                 accounts
             };
-            let secret = new_password()?;
+            let secret = new_password(true)?;
             let file = s
                 .reg
                 .create(CreateWallet {
@@ -800,7 +850,7 @@ async fn run_in(s: &Session, cmd: WalletCommand) -> Result<()> {
             let old = rpassword::prompt_password(format!("Current password for `{file}`: "))?;
             let old = Secret::from(old);
             s.reg.open(&file, old.clone()).await?;
-            let new = new_password()?;
+            let new = new_password(false)?;
             s.reg.change_secret(&file, old, new).await?;
             eprintln!("password changed");
             Ok(())
@@ -1359,12 +1409,9 @@ fn amount_arg(text: &str, price: Option<f64>) -> Result<u64> {
     match price {
         None => parse_amount(text),
         Some(p) => {
-            let usd: f64 = text
-                .trim()
-                .trim_start_matches('$')
-                .replace(',', "")
-                .parse()
-                .map_err(|_| anyhow!("`{text}` isn't a USD amount"))?;
+            let usd = parse_usd(text).ok_or_else(|| {
+                anyhow!("`{text}` isn't a positive USD amount (digits and a point, e.g. 12.50)")
+            })?;
             let sompi = usd_to_sompi(usd, p)
                 .ok_or_else(|| anyhow!("`{text}`: the amount must be positive"))?;
             eprintln!(
@@ -1396,7 +1443,15 @@ async fn draft(s: &Session, acc: &AccountView, args: &SendArgs) -> Result<SendDr
         eprintln!("payment link message: {m}");
     }
     let amount = match (&args.amount, link.amount) {
-        (Some(a), Some(l)) if !a.eq_ignore_ascii_case("max") && parse_amount(a)? != l => {
+        // A link's amount is in KAS: a typed one is checked against it in KAS, and
+        // `--usd` (or `max`) can't stand in for it.
+        (Some(_), Some(_)) if args.usd => {
+            bail!("the payment link names its amount in KAS: leave out --usd and the amount")
+        }
+        (Some(a), Some(l)) if a.eq_ignore_ascii_case("max") => {
+            bail!("the payment link asks for {} KAS, not everything", kas(l))
+        }
+        (Some(a), Some(l)) if parse_amount(a)? != l => {
             bail!(
                 "the amount differs from the payment link's ({} KAS)",
                 kas(l)
@@ -1446,13 +1501,16 @@ async fn draft(s: &Session, acc: &AccountView, args: &SendArgs) -> Result<SendDr
 }
 
 fn decode_hex(s: &str) -> Result<Vec<u8>> {
-    let s = s.trim();
+    let s = s.trim().as_bytes();
+    let nibble = |c: u8| (c as char).to_digit(16);
     if !s.len().is_multiple_of(2) {
         bail!("the payload isn't hex");
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| anyhow!("the payload isn't hex")))
+    s.chunks(2)
+        .map(|pair| match (nibble(pair[0]), nibble(pair[1])) {
+            (Some(hi), Some(lo)) => Ok((hi * 16 + lo) as u8),
+            _ => Err(anyhow!("the payload isn't hex")),
+        })
         .collect()
 }
 
@@ -1477,15 +1535,22 @@ async fn execute(
         .and_then(|k| view.keys.iter().find(|kv| &kv.id == k))
         .is_some_and(|k| k.has_passphrase);
     let pass = passphrase(has_passphrase)?;
-    let (txids, fees, _) = s.reg.send(file, &draft, &preview, secret, pass).await?;
-    for t in &txids {
+    let sent = s.reg.send(file, &draft, &preview, secret, pass).await?;
+    for t in &sent.txids {
         println!("{t}");
+    }
+    if let Some(e) = sent.error {
+        bail!(
+            "only {} of {} transactions went out: {e}",
+            sent.txids.len(),
+            preview.transactions
+        );
     }
     eprintln!(
         "submitted {} transaction{}, fees {} KAS",
-        txids.len(),
-        if txids.len() == 1 { "" } else { "s" },
-        kas(fees)
+        sent.txids.len(),
+        if sent.txids.len() == 1 { "" } else { "s" },
+        kas(sent.fees)
     );
     Ok(())
 }
@@ -1493,24 +1558,18 @@ async fn execute(
 /// What a send does, on stderr.
 fn print_preview(file: &str, acc: &AccountView, draft: &SendDraft, preview: &SendPreview) {
     eprintln!("from      {} ({file})", acc.display_name());
-    match &draft.target {
-        SendTarget::Outputs(o) => {
-            for (a, v) in o {
-                eprintln!("to        {a} | {} KAS", kas(*v));
-            }
-        }
-        SendTarget::Max(a) => eprintln!("to        {a} | {} KAS (max)", kas(preview.amount)),
-        SendTarget::Consolidate => {
-            eprintln!("to        the account's change address (consolidate)")
-        }
+    // The outputs as generated: what gets signed.
+    let max = matches!(draft.target, SendTarget::Max(_));
+    for (a, v) in &preview.payments {
+        eprintln!(
+            "to        {a} | {} KAS{}",
+            kas(*v),
+            if max { " (max)" } else { "" }
+        );
+        eprintln!("check     {}", address_groups(a, 4).join(" "));
     }
-    let destinations: Vec<&String> = match &draft.target {
-        SendTarget::Outputs(o) => o.iter().map(|(a, _)| a).collect(),
-        SendTarget::Max(a) => vec![a],
-        SendTarget::Consolidate => Vec::new(),
-    };
-    for d in destinations {
-        eprintln!("check     {}", address_groups(d, 4).join(" "));
+    if matches!(draft.target, SendTarget::Consolidate) {
+        eprintln!("to        the account's change address (consolidate)");
     }
     eprintln!("fees      {} KAS", kas(preview.fees));
     eprintln!(
@@ -1659,19 +1718,46 @@ fn read_bundle(path: &std::path::Path) -> Result<String> {
     }
 }
 
+/// What a bundle does, every transaction's outputs marked as the account's own
+/// (change) or not, on stderr.
 fn print_bundle_summary(s: &PskbSummary) {
+    let n = s.transactions.len();
     eprintln!(
-        "bundle    {} transaction{} | {} inputs ({} signed) | {} KAS in",
-        s.transactions,
-        if s.transactions == 1 { "" } else { "s" },
+        "bundle    {n} transaction{} | {} inputs ({} signed) | {} KAS in",
+        if n == 1 { "" } else { "s" },
         s.inputs,
         s.signed_inputs,
         kas(s.input_total)
     );
-    for (a, v) in &s.outputs {
-        eprintln!("pays      {a} | {} KAS", kas(*v));
+    for (i, t) in s.transactions.iter().enumerate() {
+        if n > 1 {
+            eprintln!(
+                "tx {}/{n}    {} KAS in | fee {} KAS",
+                i + 1,
+                kas(t.input_total),
+                kas(t.fee)
+            );
+        }
+        for o in &t.outputs {
+            if o.own {
+                eprintln!(
+                    "change    {} | {} KAS (this account)",
+                    o.address,
+                    kas(o.amount)
+                );
+            } else {
+                eprintln!("PAYS      {} | {} KAS", o.address, kas(o.amount));
+                eprintln!("check     {}", address_groups(&o.address, 4).join(" "));
+            }
+        }
     }
     eprintln!("fees      {} KAS", kas(s.fees));
+    if s.foreign_inputs > 0 {
+        eprintln!(
+            "warning   {} inputs aren't this account's",
+            s.foreign_inputs
+        );
+    }
 }
 
 fn bundle_of(done: PskbDone) -> Result<(String, PskbSummary)> {
@@ -1696,10 +1782,11 @@ async fn pskb(s: &Session, cmd: PskbCommand) -> Result<()> {
             );
             Ok(())
         }
-        PskbCommand::Show { wallet, file: path } => {
+        PskbCommand::Show { target, file: path } => {
             let text = read_bundle(&path)?;
-            let (file, _) = s.open(wallet.as_deref(), false).await?;
-            let (_, summary) = bundle_of(s.reg.pskb_read(&file, &text)?)?;
+            let (file, _) = s.open(target.wallet.as_deref(), false).await?;
+            let acc = s.account(&file, target.account.as_deref()).await?;
+            let (_, summary) = bundle_of(s.reg.pskb_read(&file, &acc.id, &text)?)?;
             print_bundle_summary(&summary);
             println!(
                 "{}",
@@ -1711,15 +1798,29 @@ async fn pskb(s: &Session, cmd: PskbCommand) -> Result<()> {
             );
             Ok(())
         }
-        PskbCommand::Sign { target, file: path } => {
+        PskbCommand::Sign {
+            target,
+            file: path,
+            yes,
+        } => {
             let text = read_bundle(&path)?;
             let (file, secret) = s.open(target.wallet.as_deref(), false).await?;
             let acc = s.account(&file, target.account.as_deref()).await?;
-            let (_, summary) = bundle_of(s.reg.pskb_read(&file, &text)?)?;
+            let (_, summary) = bundle_of(s.reg.pskb_read(&file, &acc.id, &text)?)?;
             print_bundle_summary(&summary);
+            if let Some(why) = summary.refusal() {
+                bail!("refusing to sign: {why}");
+            }
+            // The bundle may come in on stdin: ask on the terminal.
+            if !yes && !confirm_on_tty("Sign it?")? {
+                bail!("cancelled");
+            }
             let pass = passphrase(needs_passphrase(s, &file, &acc).await?)?;
-            let (signed, summary) =
-                bundle_of(s.reg.pskb_sign(&file, &acc.id, &text, secret, pass).await?)?;
+            let (signed, summary) = bundle_of(
+                s.reg
+                    .pskb_sign(&file, &acc.id, &text, &summary, secret, pass)
+                    .await?,
+            )?;
             println!("{signed}");
             eprintln!(
                 "signed {} of {} inputs",
@@ -1735,17 +1836,28 @@ async fn pskb(s: &Session, cmd: PskbCommand) -> Result<()> {
             let text = read_bundle(&path)?;
             let (file, _) = s.open(target.wallet.as_deref(), true).await?;
             let acc = s.account(&file, target.account.as_deref()).await?;
-            let (_, summary) = bundle_of(s.reg.pskb_read(&file, &text)?)?;
+            let (_, summary) = bundle_of(s.reg.pskb_read(&file, &acc.id, &text)?)?;
             print_bundle_summary(&summary);
-            if !yes && !confirm("Broadcast?")? {
+            if !yes && !confirm_on_tty("Broadcast?")? {
                 bail!("cancelled");
             }
-            match s.reg.pskb_broadcast(&file, &acc.id, &text).await? {
-                PskbDone::Broadcast { txids } => {
-                    for t in txids {
+            match s
+                .reg
+                .pskb_broadcast(&file, &acc.id, &text, &summary)
+                .await?
+            {
+                PskbDone::Broadcast { txids, error } => {
+                    for t in &txids {
                         println!("{t}");
                     }
-                    Ok(())
+                    match error {
+                        Some(e) => bail!(
+                            "only {} of {} transactions went out: {e}",
+                            txids.len(),
+                            summary.transactions.len()
+                        ),
+                        None => Ok(()),
+                    }
                 }
                 PskbDone::Bundle { .. } => bail!("nothing was broadcast"),
             }
@@ -1766,7 +1878,10 @@ async fn speed_up(
         Some(r) => r,
         None => s.reg.fee_rates().await?.priority.max(1.0) * 2.0,
     };
-    let (old, new, _) = s.reg.speed_up(&file, &acc.id, txid, rate, None).await?;
+    let (old, new, _) = s
+        .reg
+        .speed_up(&file, &acc.id, txid, rate, None, None)
+        .await?;
     eprintln!("fee rate  {rate:.2} sompi/gram");
     eprintln!("fees      {} KAS now, {} KAS after", kas(old), kas(new));
     if !yes && !confirm("Replace it?")? {
@@ -1775,10 +1890,23 @@ async fn speed_up(
     let pass = passphrase(needs_passphrase(s, &file, &acc).await?)?;
     let (_, _, replaced) = s
         .reg
-        .speed_up(&file, &acc.id, txid, rate, Some((secret, pass)))
+        .speed_up(&file, &acc.id, txid, rate, Some((secret, pass)), Some(new))
         .await?;
     if let Some(t) = replaced {
         println!("{t}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_hex_refuses_what_isnt_hex_without_panicking() {
+        assert_eq!(decode_hex(" 00ff7A ").unwrap(), vec![0, 255, 0x7a]);
+        assert!(decode_hex("ab€c").is_err());
+        assert!(decode_hex("+f").is_err());
+        assert!(decode_hex("abc").is_err());
+    }
 }

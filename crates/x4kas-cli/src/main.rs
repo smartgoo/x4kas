@@ -106,12 +106,12 @@ pub enum Command {
         #[command(subcommand)]
         cmd: LabelsCommand,
     },
-    /// Run, save and explain queries over the address index; needs no node
     /// HD wallets: create, accounts, addresses, UTXOs, send
     Wallet {
         #[command(subcommand)]
         cmd: WalletCommand,
     },
+    /// Run, save and explain queries over the address index; needs no node
     #[command(after_help = query::AFTER_HELP)]
     Query {
         #[command(subcommand)]
@@ -119,9 +119,20 @@ pub enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let args = Args::parse();
+    // The wallet SDK keeps its folder in a global set without synchronization: before
+    // the runtime starts any thread.
+    if matches!(args.command, Command::Wallet { .. }) {
+        x4kas_core::wallet::init_storage()?;
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(args))
+}
+
+async fn run(args: Args) -> Result<()> {
     // To stderr, never stdout (the command's output); kept until `main` returns.
     let _logs = init_logging(&args);
     let url = args.url.as_deref();

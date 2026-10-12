@@ -8,7 +8,8 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use super::meta::LabelKind;
-use super::service::{CreateWallet, SendDraft, WalletRegistry};
+use super::pskb::PskbSummary;
+use super::service::{CreateWallet, SendDraft, SendResult, WalletRegistry};
 use super::state::*;
 use super::{Secret, generate_mnemonic};
 use crate::app::App;
@@ -126,7 +127,8 @@ pub enum WalletCommand {
         file: String,
         key_id: String,
     },
-    /// Save the wallets' settings (auto-lock) and apply them.
+    /// Save the wallets' settings (auto-lock): the frontend sets `App.wallets.settings`
+    /// first, and the save writes what it holds then.
     Settings(super::WalletSettings),
     /// Set (or with an empty label, remove) a wallet label.
     SetLabel {
@@ -163,17 +165,21 @@ pub enum WalletCommand {
         draft: SendDraft,
         preview: SendPreview,
     },
-    /// Read a PSKB to show what it does.
+    /// Read a PSKB to show what it does (for an account: which outputs are its own).
     PskbRead {
         request: u64,
         file: String,
+        account: String,
         text: String,
     },
+    /// Sign a PSKB whose summary (`reviewed`, from a `PskbRead` of the same text) the
+    /// user confirmed.
     PskbSign {
         request: u64,
         file: String,
         account: String,
         text: String,
+        reviewed: Box<PskbSummary>,
         wallet_secret: Secret,
         payment_secret: Option<Secret>,
     },
@@ -182,6 +188,7 @@ pub enum WalletCommand {
         file: String,
         account: String,
         text: String,
+        reviewed: Box<PskbSummary>,
     },
     /// Work out a replacement's fees (`secrets: None`), or sign and submit it.
     SpeedUp {
@@ -190,6 +197,8 @@ pub enum WalletCommand {
         txid: String,
         fee_rate: f64,
         secrets: Option<(Secret, Option<Secret>)>,
+        /// The new fee the user was shown, when signing.
+        expected_fees: Option<u64>,
     },
 }
 
@@ -233,6 +242,46 @@ impl WalletCommand {
             WalletCommand::SpeedUp { .. } => "SpeedUp",
         }
     }
+
+    /// The wallet file the command acts on, if one.
+    pub fn file(&self) -> Option<&str> {
+        match self {
+            WalletCommand::RefreshFiles
+            | WalletCommand::GenerateMnemonic { .. }
+            | WalletCommand::Discover { .. }
+            | WalletCommand::Create(_)
+            | WalletCommand::ImportFile(_)
+            | WalletCommand::FeeRates
+            | WalletCommand::Settings(_) => None,
+            WalletCommand::Close(file)
+            | WalletCommand::Delete(file)
+            | WalletCommand::ExportLabels(file)
+            | WalletCommand::Open { file, .. }
+            | WalletCommand::Rename { file, .. }
+            | WalletCommand::ChangeSecret { file, .. }
+            | WalletCommand::AddKey { file, .. }
+            | WalletCommand::CreateAccount { file, .. }
+            | WalletCommand::ImportXpub { file, .. }
+            | WalletCommand::RenameAccount { file, .. }
+            | WalletCommand::NewAddress { file, .. }
+            | WalletCommand::Rescan { file, .. }
+            | WalletCommand::Freeze { file, .. }
+            | WalletCommand::Estimate { file, .. }
+            | WalletCommand::Send { file, .. }
+            | WalletCommand::History { file, .. }
+            | WalletCommand::RevealSecret { file, .. }
+            | WalletCommand::MarkBackedUp { file, .. }
+            | WalletCommand::SetLabel { file, .. }
+            | WalletCommand::ImportLabels { file, .. }
+            | WalletCommand::ExportHistory { file, .. }
+            | WalletCommand::SignMessage { file, .. }
+            | WalletCommand::PskbCreate { file, .. }
+            | WalletCommand::PskbRead { file, .. }
+            | WalletCommand::PskbSign { file, .. }
+            | WalletCommand::PskbBroadcast { file, .. }
+            | WalletCommand::SpeedUp { file, .. } => Some(file),
+        }
+    }
 }
 
 /// Only the command's name: its fields hold secrets, addresses and outpoints.
@@ -242,16 +291,68 @@ impl std::fmt::Debug for WalletCommand {
     }
 }
 
-/// The latest estimate per wallet, so a slow one doesn't overwrite a newer one.
+/// The latest estimate per wallet, so a slow one doesn't overwrite a newer one, and
+/// whether a send runs, so no estimate lands over its progress.
 #[derive(Default)]
-pub struct EstimateGenerations(std::sync::Mutex<std::collections::HashMap<String, u64>>);
+pub struct EstimateGenerations(std::sync::Mutex<std::collections::HashMap<String, Generation>>);
+
+#[derive(Default)]
+struct Generation {
+    latest: u64,
+    sending: usize,
+}
 
 impl EstimateGenerations {
-    fn set(&self, file: &str, generation: u64) {
-        self.0.lock().unwrap().insert(file.to_string(), generation);
+    /// Start an estimate: `false` (drop it) while a send runs or once a newer one
+    /// started (tasks may start out of order).
+    fn begin_estimate(&self, file: &str, generation: u64) -> bool {
+        let mut map = self.0.lock().unwrap();
+        let g = map.entry(file.to_string()).or_default();
+        if g.sending > 0 || generation < g.latest {
+            return false;
+        }
+        g.latest = generation;
+        true
     }
     fn is_current(&self, file: &str, generation: u64) -> bool {
-        self.0.lock().unwrap().get(file) == Some(&generation)
+        self.0
+            .lock()
+            .unwrap()
+            .get(file)
+            .is_some_and(|g| g.sending == 0 && g.latest == generation)
+    }
+    /// Mark a send running until the guard drops: when it returns, panics or is
+    /// aborted, so a send that never finished doesn't block estimates for good.
+    fn begin_send<'a>(&'a self, file: &str) -> SendRunning<'a> {
+        self.0
+            .lock()
+            .unwrap()
+            .entry(file.to_string())
+            .or_default()
+            .sending += 1;
+        SendRunning {
+            generations: self,
+            file: file.to_string(),
+        }
+    }
+}
+
+/// A send in progress (`EstimateGenerations::begin_send`).
+struct SendRunning<'a> {
+    generations: &'a EstimateGenerations,
+    file: String,
+}
+
+impl Drop for SendRunning<'_> {
+    fn drop(&mut self) {
+        // Not `unwrap`: this may run while a panic unwinds.
+        let mut map = match self.generations.0.lock() {
+            Ok(m) => m,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(g) = map.get_mut(&self.file) {
+            g.sending = g.sending.saturating_sub(1);
+        }
     }
 }
 
@@ -334,18 +435,27 @@ pub async fn run(
             passphrase,
         } => {
             busy(&app, "", Some("Looking for accounts…")).await;
-            let result = reg.discover(mnemonic, passphrase, 20, 5).await;
+            let result = reg
+                .discover(
+                    mnemonic,
+                    passphrase,
+                    super::DISCOVER_ADDRESSES,
+                    super::DISCOVER_ACCOUNTS,
+                )
+                .await;
             busy(&app, "", None).await;
             let mut app = app.write().await;
             app.wallets.discovery = Some(match result {
-                Ok(last) => DiscoveryResult {
+                Ok(d) => DiscoveryResult {
                     request,
-                    last_account_index: Some(last as u64),
+                    last_account_index: d.last_used.map(u64::from),
+                    searched: Some(d.searched()),
                     error: None,
                 },
                 Err(e) => DiscoveryResult {
                     request,
                     last_account_index: None,
+                    searched: None,
                     error: Some(format!("{e:#}")),
                 },
             });
@@ -505,9 +615,14 @@ pub async fn run(
             draft,
             generation,
         } => {
-            estimates.set(&file, generation);
+            if !estimates.begin_estimate(&file, generation) {
+                return;
+            }
             {
                 let mut a = app.write().await;
+                if matches!(a.wallets.send.get(&file), Some(SendStatus::Sending { .. })) {
+                    return;
+                }
                 a.wallets.send.insert(file.clone(), SendStatus::Estimating);
                 a.mark_dirty();
             }
@@ -517,7 +632,7 @@ pub async fn run(
             }
             let mut a = app.write().await;
             let status = match result {
-                Ok(p) => SendStatus::Estimated(p),
+                Ok(p) => SendStatus::Estimated(Box::new(p)),
                 Err(e) => SendStatus::EstimateFailed(format!("{e:#}")),
             };
             if matches!(
@@ -536,7 +651,7 @@ pub async fn run(
             payment_secret,
         } => {
             // No estimate may land over the send's progress.
-            estimates.set(&file, u64::MAX);
+            let running = estimates.begin_send(&file);
             {
                 let mut a = app.write().await;
                 a.wallets
@@ -547,9 +662,20 @@ pub async fn run(
             let result = reg
                 .send(&file, &draft, &preview, wallet_secret, payment_secret)
                 .await;
+            drop(running);
             let mut a = app.write().await;
             let status = match result {
-                Ok((txids, fees, amount)) => SendStatus::Sent {
+                Ok(SendResult {
+                    txids,
+                    error: Some(error),
+                    ..
+                }) => SendStatus::PartlySent { txids, error },
+                Ok(SendResult {
+                    txids,
+                    fees,
+                    amount,
+                    error: None,
+                }) => SendStatus::Sent {
                     txids,
                     fees,
                     amount,
@@ -579,6 +705,9 @@ pub async fn run(
             let page = a.wallets.history.entry(key).or_default();
             page.loading = false;
             match result {
+                // An older page read for rows that moved since (a first page reloaded
+                // meanwhile) would duplicate rows: dropped.
+                Ok(_) if start > 0 && start != page.rows.len() as u64 => {}
                 Ok((rows, total)) => {
                     if start == 0 {
                         page.rows = rows;
@@ -612,10 +741,15 @@ pub async fn run(
             Ok(revealed) => {
                 let mut a = app.write().await;
                 a.wallets.revealed = Some(revealed);
-                a.wallets.error = None;
+                a.wallets.reveal_error = None;
                 a.mark_dirty();
             }
-            Err(e) => fail(&app, "Couldn't show the recovery phrase", e).await,
+            Err(e) => {
+                tracing::warn!("wallet: couldn't show the recovery phrase: {e:#}");
+                let mut a = app.write().await;
+                a.wallets.reveal_error = Some((request, format!("{e:#}")));
+                a.mark_dirty();
+            }
         },
         WalletCommand::MarkBackedUp { file, key_id } => {
             match reg.mark_backed_up(&file, &key_id).await {
@@ -623,10 +757,14 @@ pub async fn run(
                 Err(e) => fail(&app, "Couldn't save the backup mark", e).await,
             }
         }
-        WalletCommand::Settings(settings) => {
+        WalletCommand::Settings(_) => {
+            // Saves run one at a time and write what the app holds then (the GUI sets it
+            // before asking), so a slow earlier save never lands last with an older value.
+            static SAVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+            let _saving = SAVING.lock().await;
+            let settings = app.read().await.wallets.settings;
             let result = tokio::task::spawn_blocking(move || settings.save()).await;
             let mut a = app.write().await;
-            a.wallets.settings = settings;
             a.wallets.settings_error = match result {
                 Ok(Ok(())) => {
                     tracing::info!(
@@ -732,9 +870,10 @@ pub async fn run(
         WalletCommand::PskbRead {
             request,
             file,
+            account,
             text,
         } => {
-            let result = reg.pskb_read(&file, &text);
+            let result = reg.pskb_read(&file, &account, &text);
             pskb_outcome(&app, request, result).await;
         }
         WalletCommand::PskbSign {
@@ -742,11 +881,19 @@ pub async fn run(
             file,
             account,
             text,
+            reviewed,
             wallet_secret,
             payment_secret,
         } => {
             let result = reg
-                .pskb_sign(&file, &account, &text, wallet_secret, payment_secret)
+                .pskb_sign(
+                    &file,
+                    &account,
+                    &text,
+                    &reviewed,
+                    wallet_secret,
+                    payment_secret,
+                )
                 .await;
             pskb_outcome(&app, request, result).await;
         }
@@ -755,8 +902,9 @@ pub async fn run(
             file,
             account,
             text,
+            reviewed,
         } => {
-            let result = reg.pskb_broadcast(&file, &account, &text).await;
+            let result = reg.pskb_broadcast(&file, &account, &text, &reviewed).await;
             pskb_outcome(&app, request, result).await;
         }
         WalletCommand::SpeedUp {
@@ -765,6 +913,7 @@ pub async fn run(
             txid,
             fee_rate,
             secrets,
+            expected_fees,
         } => {
             let submit = secrets.is_some();
             {
@@ -778,10 +927,14 @@ pub async fn run(
                 s.fee_rate = fee_rate;
                 s.busy = true;
                 s.error = None;
+                if !submit {
+                    // The fees shown are always the rate's being worked out.
+                    s.fees = None;
+                }
                 a.mark_dirty();
             }
             let result = reg
-                .speed_up(&file, &account, &txid, fee_rate, secrets)
+                .speed_up(&file, &account, &txid, fee_rate, secrets, expected_fees)
                 .await;
             let mut a = app.write().await;
             if let Some(s) = a.wallets.speed_up.as_mut().filter(|s| s.txid == txid) {
@@ -807,6 +960,23 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_send_that_panics_doesnt_block_estimates() {
+        let g = EstimateGenerations::default();
+        assert!(g.begin_estimate("w", 1));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _running = g.begin_send("w");
+            assert!(!g.begin_estimate("w", 2));
+            panic!("in the SDK");
+        }));
+        assert!(caught.is_err());
+        assert!(g.begin_estimate("w", 3));
+        assert!(g.is_current("w", 3));
+        // Another wallet's send never blocks this one's estimates.
+        let _other = g.begin_send("v");
+        assert!(g.begin_estimate("w", 4));
+    }
 
     #[test]
     fn debug_hides_secrets() {

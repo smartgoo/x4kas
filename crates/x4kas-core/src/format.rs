@@ -283,10 +283,42 @@ pub fn format_duration_ms(ms: u64) -> String {
     out
 }
 
+/// A decimal as typed with its digit grouping removed: `_` anywhere, and a comma only
+/// as a thousands separator, between groups of three digits before the point
+/// (`1,000.5`). `None` for any other comma: `0,5` is a decimal comma, which read as a
+/// separator would mean 5.
+pub fn strip_digit_grouping(s: &str) -> Option<String> {
+    let s = s.trim().replace('_', "");
+    if !s.contains(',') {
+        return Some(s);
+    }
+    let unsigned = s.trim_start_matches(['-', '+']);
+    let (int, frac) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let mut groups = int.split(',');
+    let first = groups.next()?;
+    let well_formed =
+        !frac.contains(',') && (1..=3).contains(&first.len()) && groups.all(|g| g.len() == 3);
+    well_formed.then(|| s.replace(',', ""))
+}
+
+/// A dollar amount as typed (`12.50`, `$1,000`): positive and finite, digits and one
+/// point only (no exponent, no decimal comma).
+pub fn parse_usd(s: &str) -> Option<f64> {
+    let s = strip_digit_grouping(s.trim().trim_start_matches('$'))?;
+    if s.is_empty()
+        || s.matches('.').count() > 1
+        || !s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return None;
+    }
+    s.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
+
 /// A KAS amount written as a decimal (`1.5`, `-0.00000001`, `1,000`) as sompi, exactly:
-/// no floating point. `None` for more than 8 decimals or anything that isn't a number.
+/// no floating point. `None` for more than 8 decimals, a comma that isn't a thousands
+/// separator (`0,5`), or anything that isn't a number.
 pub fn parse_kas_to_sompi(s: &str) -> Option<i64> {
-    let s = s.trim().replace([',', '_'], "");
+    let s = strip_digit_grouping(s)?;
     let (negative, s) = match s.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, s.strip_prefix('+').unwrap_or(&s)),
@@ -624,6 +656,20 @@ mod tests {
         assert_eq!(parse_kas_to_sompi("0.00000001"), Some(1));
         assert_eq!(parse_kas_to_sompi("-2"), Some(-200_000_000));
         assert_eq!(parse_kas_to_sompi("1,000.25"), Some(100_025_000_000));
+        // A comma only as a thousands separator: never a decimal comma read as one.
+        assert_eq!(parse_kas_to_sompi("1,234,567"), Some(123_456_700_000_000));
+        assert_eq!(parse_kas_to_sompi("0,5"), None);
+        assert_eq!(parse_kas_to_sompi("1,50"), None);
+        assert_eq!(parse_kas_to_sompi("1,5000"), None);
+        assert_eq!(parse_kas_to_sompi("1.000,5"), None);
+        assert_eq!(parse_kas_to_sompi(",500"), None);
+        assert_eq!(parse_usd("$1,234.56"), Some(1234.56));
+        assert_eq!(parse_usd("12.5"), Some(12.5));
+        for bad in [
+            "0,5", "1.234,56", "1e3", "inf", "NaN", "-5", "0", "", "1.2.3",
+        ] {
+            assert_eq!(parse_usd(bad), None, "{bad}");
+        }
         assert_eq!(parse_kas_to_sompi(".5"), Some(50_000_000));
         assert_eq!(parse_kas_to_sompi("0.000000001"), None);
         assert_eq!(parse_kas_to_sompi("abc"), None);

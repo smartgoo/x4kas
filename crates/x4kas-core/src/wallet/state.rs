@@ -349,6 +349,11 @@ pub struct SendPreview {
     /// The account's UTXOs the send spends, in the order the generator took them: the
     /// send signs these and no others.
     pub inputs: Vec<Outpoint>,
+    /// The final transaction's outputs but the change (address, sompi): what the send
+    /// pays, compared again before signing.
+    pub payments: Vec<(String, u64)>,
+    /// The draft this previews (set by `estimate`): a send signs only this draft.
+    pub draft: Option<super::service::SendDraft>,
     /// What deserves a second look before signing.
     pub warnings: Vec<SendWarning>,
     /// What the send reveals about the wallet.
@@ -417,7 +422,7 @@ pub enum SendStatus {
     #[default]
     Idle,
     Estimating,
-    Estimated(SendPreview),
+    Estimated(Box<SendPreview>),
     EstimateFailed(String),
     Sending {
         submitted: usize,
@@ -428,6 +433,12 @@ pub enum SendStatus {
         amount: u64,
     },
     Failed(String),
+    /// A batch stopped partway: `txids` were accepted (moving funds within the account),
+    /// the rest not.
+    PartlySent {
+        txids: Vec<String>,
+        error: String,
+    },
 }
 
 /// A wallet event worth telling the user (a toast).
@@ -482,10 +493,17 @@ pub struct WalletsState {
     pub storage_error: Option<String>,
     /// A key's recovery secret asked for to back it up: shown, then cleared.
     pub revealed: Option<RevealedSecret>,
+    /// Why a recovery secret couldn't be shown, by the request that asked.
+    pub reveal_error: Option<(u64, String)>,
     /// When open wallets lock by themselves (`~/.x4kas/wallet.toml`).
     pub settings: super::WalletSettings,
     /// Why the settings couldn't be loaded or saved, if so.
     pub settings_error: Option<String>,
+    /// Bumped by the GUI on every frame with user input: the auto-lock task reads it.
+    pub input_seq: u64,
+    /// Bumped by the auto-lock task each time it locks: the GUI then drops typed
+    /// passwords and shown phrases, and hides the wallets being closed.
+    pub lock_seq: u64,
     /// The last PSKB made, signed, read or broadcast.
     pub pskb: Option<PskbOutcome>,
     /// The last message signed.
@@ -522,8 +540,10 @@ pub enum PskbDone {
         text: String,
         summary: super::pskb::PskbSummary,
     },
+    /// The transactions submitted, in order; `error` says why the rest weren't.
     Broadcast {
         txids: Vec<String>,
+        error: Option<String>,
     },
 }
 
@@ -597,6 +617,8 @@ pub struct DiscoveryResult {
     pub request: u64,
     /// The last account index with activity, if any.
     pub last_account_index: Option<u64>,
+    /// What was searched (`Discovery::searched`), once done.
+    pub searched: Option<String>,
     pub error: Option<String>,
 }
 

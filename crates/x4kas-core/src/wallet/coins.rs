@@ -2,8 +2,9 @@
 //! each account has frozen, which automatic selection never spends. Not secret, and
 //! only x4kas knows it: another wallet opening the same file spends frozen coins.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -59,22 +60,6 @@ impl CoinFile {
         }
     }
 
-    /// Drop frozen outpoints that are no longer UTXOs of the account.
-    pub fn retain_unspent(&mut self, account: &str, unspent: &BTreeSet<Outpoint>) -> bool {
-        let Some(entry) = self.accounts.get_mut(account) else {
-            return false;
-        };
-        let before = entry.frozen.len();
-        entry
-            .frozen
-            .retain(|s| s.parse::<Outpoint>().is_ok_and(|o| unspent.contains(&o)));
-        let changed = entry.frozen.len() != before;
-        if entry.frozen.is_empty() {
-            self.accounts.remove(account);
-        }
-        changed
-    }
-
     /// Apply `edit` to the file on disk under its lock (keeping what another process
     /// changed) and return the result.
     pub fn update_file(path: &Path, edit: impl FnOnce(&mut CoinFile)) -> Result<CoinFile> {
@@ -88,6 +73,54 @@ impl CoinFile {
             let out = toml::to_string_pretty(&file)?;
             Ok((file, out))
         })
+    }
+}
+
+/// How long a frozen outpoint must be missing from a synced node's UTXO lists before
+/// its freeze mark goes. A mark left on a spent coin costs nothing (an outpoint is
+/// never reused), a mark dropped from an unspent one lets automatic selection spend
+/// it, so this errs long.
+pub const FROZEN_SPENT_AFTER: Duration = Duration::from_secs(30 * 60);
+/// And on at least this many such lists.
+pub const FROZEN_SPENT_LISTS: u32 = 3;
+
+/// An account's frozen outpoints a synced node's UTXO list lacked: when each first
+/// went missing and on how many lists since. One that shows up again starts over.
+#[derive(Debug, Default)]
+pub struct FrozenWatch {
+    missing: HashMap<Outpoint, (Instant, u32)>,
+}
+
+impl FrozenWatch {
+    /// Note a UTXO list from a node: `synced` whether the node was synced when it gave
+    /// it, `present` the outpoints it held. Returns the frozen outpoints now taken as
+    /// spent (missing on `FROZEN_SPENT_LISTS` synced lists over `FROZEN_SPENT_AFTER`).
+    /// A list from a node not synced proves nothing and starts every count over.
+    pub fn observe(
+        &mut self,
+        frozen: &BTreeSet<Outpoint>,
+        present: &BTreeSet<Outpoint>,
+        synced: bool,
+        now: Instant,
+    ) -> Vec<Outpoint> {
+        if !synced {
+            self.missing.clear();
+            return Vec::new();
+        }
+        self.missing
+            .retain(|o, _| frozen.contains(o) && !present.contains(o));
+        let mut spent = Vec::new();
+        for o in frozen.difference(present) {
+            let (since, lists) = self.missing.entry(o.clone()).or_insert((now, 0));
+            *lists += 1;
+            if *lists >= FROZEN_SPENT_LISTS && now.duration_since(*since) >= FROZEN_SPENT_AFTER {
+                spent.push(o.clone());
+            }
+        }
+        for o in &spent {
+            self.missing.remove(o);
+        }
+        spent
     }
 }
 
@@ -116,12 +149,32 @@ mod tests {
     }
 
     #[test]
-    fn spent_outpoints_are_dropped() {
-        let mut f = CoinFile::default();
-        f.set_frozen("acc", &[op(0), op(1)], true);
-        assert!(f.retain_unspent("acc", &[op(1)].into_iter().collect()));
-        assert_eq!(f.frozen("acc"), [op(1)].into_iter().collect());
-        assert!(f.retain_unspent("acc", &BTreeSet::new()));
-        assert!(f.accounts.is_empty());
+    fn frozen_mark_goes_only_after_a_sustained_absence_on_a_synced_node() {
+        let frozen: BTreeSet<Outpoint> = [op(0), op(1)].into_iter().collect();
+        let present: BTreeSet<Outpoint> = [op(1)].into_iter().collect();
+        let t0 = Instant::now();
+        let mut w = FrozenWatch::default();
+        // Many lists in quick succession, as a reconnect's refreshes give, never thaw.
+        for i in 0..10 {
+            let now = t0 + Duration::from_millis(i * 100);
+            assert!(w.observe(&frozen, &present, true, now).is_empty());
+        }
+        // A long absence with too few lists doesn't either.
+        let mut w = FrozenWatch::default();
+        assert!(w.observe(&frozen, &present, true, t0).is_empty());
+        let late = t0 + FROZEN_SPENT_AFTER * 2;
+        assert!(w.observe(&frozen, &present, true, late).is_empty());
+        assert_eq!(w.observe(&frozen, &present, true, late), vec![op(0)]);
+        // A node not synced starts over, and so does a list holding it again.
+        let mut w = FrozenWatch::default();
+        w.observe(&frozen, &present, true, t0);
+        w.observe(&frozen, &present, true, t0);
+        w.observe(&frozen, &present, false, late);
+        assert!(w.observe(&frozen, &present, true, late).is_empty());
+        let mut w = FrozenWatch::default();
+        w.observe(&frozen, &present, true, t0);
+        w.observe(&frozen, &present, true, t0);
+        w.observe(&frozen, &frozen, true, late);
+        assert!(w.observe(&frozen, &present, true, late).is_empty());
     }
 }

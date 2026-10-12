@@ -507,7 +507,7 @@ impl GuiApp {
         widgets::set_testnet(ctx, testnet);
         widgets::set_direct(ctx, app.connection.is_direct());
         widgets::set_labels(ctx, app.labels.clone());
-        self.wallet.auto_lock(ctx, &mut app, &self.cmd_tx);
+        self.wallet.auto_lock(ctx, &mut app);
 
         // The Health page on show is someone looking: nothing logged so far is new.
         let unseen = match &self.log_buffer {

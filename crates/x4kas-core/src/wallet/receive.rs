@@ -61,6 +61,10 @@ impl PaymentUri {
             let value = decode(value)?;
             match key {
                 "amount" => {
+                    // A link's amount is plain digits and a point: no grouping.
+                    if value.contains([',', '_']) {
+                        bail!("`{value}` isn't a KAS amount (a link's uses no commas)");
+                    }
                     let sompi = parse_kas_to_sompi(&value)
                         .and_then(|v| u64::try_from(v).ok())
                         .filter(|v| *v > 0)
@@ -219,6 +223,8 @@ mod tests {
         assert!(PaymentUri::parse("kaspa:nonsense").is_err());
         assert!(PaymentUri::parse(&format!("{ADDR}?amount=abc")).is_err());
         assert!(PaymentUri::parse(&format!("{ADDR}?amount=-1")).is_err());
+        assert!(PaymentUri::parse(&format!("{ADDR}?amount=0,5")).is_err());
+        assert!(PaymentUri::parse(&format!("{ADDR}?amount=1,000")).is_err());
         assert!(PaymentUri::parse(&format!("{ADDR}?req-expires=1")).is_err());
         // Parameters it doesn't know (and doesn't need) are ignored.
         assert!(PaymentUri::parse(&format!("{ADDR}?foo=1&amount=1")).is_ok());

@@ -9255,6 +9255,7 @@ dependencies = [
  "kaspa-wallet-keys",
  "kaspa-wallet-pskt",
  "kaspa-wrpc-client",
+ "libc",
  "log",
  "qrcode",
  "regex",

@@ -1,6 +1,7 @@
 //! The wallets' settings (`~/.x4kas/wallet.toml`): when open wallets lock by themselves.
-//! [`AutoLock`] decides when, from the clocks and the user's input; the GUI closes the
-//! open wallets then (the CLI's commands never stay open).
+//! [`AutoLock`] decides when, from the clocks and the user's input; the controller ticks
+//! it every second, whether or not the GUI draws (a minimized window draws nothing), and
+//! closes the open wallets then (the CLI's commands never stay open).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -10,7 +11,8 @@ use serde::{Deserialize, Serialize};
 
 /// The idle periods Settings offers, in minutes (0: never).
 pub const AUTO_LOCK_CHOICES: [u32; 7] = [0, 1, 5, 15, 30, 60, 240];
-/// A wall clock ahead of the monotonic one by this much means the machine slept.
+/// A clock that counts sleep ahead of one that doesn't by this much means the machine
+/// slept.
 const SLEEP_GAP: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,44 +88,43 @@ impl LockReason {
     }
 }
 
-/// The idle and sleep clock behind auto-lock: fed every frame with the wall clock (ms),
-/// a monotonic clock and whether the user did anything.
+/// The idle and sleep clock behind auto-lock: fed with two monotonic clocks, one that
+/// stands still while the machine sleeps and one that doesn't ([`clocks`]), and whether
+/// the user did anything since the last tick.
 #[derive(Debug, Clone)]
 pub struct AutoLock {
-    wall_ms: u64,
-    mono: Duration,
+    awake: Duration,
+    total: Duration,
     idle: Duration,
 }
 
 impl AutoLock {
-    pub fn new(wall_ms: u64, mono: Duration) -> Self {
+    pub fn new(awake: Duration, total: Duration) -> Self {
         AutoLock {
-            wall_ms,
-            mono,
+            awake,
+            total,
             idle: Duration::ZERO,
         }
     }
 
-    /// Advance the clocks; `Some` when the open wallets should lock now. A monotonic
-    /// clock stands still while the machine sleeps (macOS, Linux) and the wall clock
-    /// doesn't, so the gap between them is the sleep, and it counts as idle time too.
+    /// Advance the clocks; `Some` when the open wallets should lock now. The gap between
+    /// the clock that counts sleep and the one that doesn't is the sleep, and it counts
+    /// as idle time too.
     pub fn tick(
         &mut self,
-        wall_ms: u64,
-        mono: Duration,
+        awake: Duration,
+        total: Duration,
         input: bool,
         settings: &WalletSettings,
     ) -> Option<LockReason> {
-        let mono_delta = mono.saturating_sub(self.mono);
-        let wall_delta = Duration::from_millis(wall_ms.saturating_sub(self.wall_ms));
-        self.wall_ms = wall_ms;
-        self.mono = mono;
-        let slept = wall_delta > mono_delta + SLEEP_GAP;
-        if input {
-            self.idle = Duration::ZERO;
-        } else {
-            self.idle += mono_delta.max(wall_delta);
-        }
+        let awake_delta = awake.saturating_sub(self.awake);
+        let total_delta = total.saturating_sub(self.total);
+        self.awake = awake.max(self.awake);
+        self.total = total.max(self.total);
+        let slept = total_delta > awake_delta + SLEEP_GAP;
+        // The time since the last tick counts before the input that ends it: input
+        // after a sleep or a stall was idle all along.
+        self.idle = self.idle.saturating_add(awake_delta.max(total_delta));
         if slept && settings.lock_on_sleep {
             self.idle = Duration::ZERO;
             return Some(LockReason::Sleep);
@@ -133,8 +134,51 @@ impl AutoLock {
             self.idle = Duration::ZERO;
             return Some(LockReason::Idle(limit));
         }
+        if input {
+            self.idle = Duration::ZERO;
+        }
         None
     }
+}
+
+/// `(awake, total)`: a monotonic clock that stands still while the machine sleeps, and
+/// one that doesn't. Neither follows the wall clock, so a clock change (an NTP
+/// correction, the user setting the time) is never taken for a sleep. Where the system
+/// has no such pair (Windows), the total is the wall clock's progress, never going back.
+pub fn clocks() -> (Duration, Duration) {
+    #[cfg(target_os = "macos")]
+    const CLOCKS: (libc::clockid_t, libc::clockid_t) =
+        (libc::CLOCK_UPTIME_RAW, libc::CLOCK_MONOTONIC_RAW);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    const CLOCKS: (libc::clockid_t, libc::clockid_t) =
+        (libc::CLOCK_MONOTONIC, libc::CLOCK_BOOTTIME);
+    #[cfg(unix)]
+    {
+        fn read(id: libc::clockid_t) -> Option<Duration> {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `ts` is a valid, writable timespec.
+            let ok = unsafe { libc::clock_gettime(id, &mut ts) } == 0;
+            ok.then(|| Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
+        }
+        if let (Some(awake), Some(total)) = (read(CLOCKS.0), read(CLOCKS.1)) {
+            return (awake, total);
+        }
+    }
+    fallback_clocks()
+}
+
+/// The process's monotonic clock, and the wall clock's progress since it started.
+fn fallback_clocks() -> (Duration, Duration) {
+    use std::sync::OnceLock;
+    use std::time::{Instant, SystemTime};
+    static START: OnceLock<(Instant, SystemTime)> = OnceLock::new();
+    let (mono, wall) = START.get_or_init(|| (Instant::now(), SystemTime::now()));
+    let awake = mono.elapsed();
+    let total = SystemTime::now().duration_since(*wall).unwrap_or_default();
+    (awake, total)
 }
 
 #[cfg(test)]
@@ -146,51 +190,75 @@ mod tests {
         lock_on_sleep: true,
     };
 
+    fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
+    }
+
+    #[test]
+    fn input_after_a_stall_still_locks() {
+        let mut lock = AutoLock::new(Duration::ZERO, Duration::ZERO);
+        // No tick for six minutes, then one carrying input.
+        assert_eq!(
+            lock.tick(secs(360), secs(360), true, &S),
+            Some(LockReason::Idle(5))
+        );
+        // Input on time resets the clock.
+        let mut lock = AutoLock::new(Duration::ZERO, Duration::ZERO);
+        assert_eq!(lock.tick(secs(240), secs(240), true, &S), None);
+        assert_eq!(lock.tick(secs(480), secs(480), false, &S), None);
+    }
+
     #[test]
     fn locks_after_idle_minutes() {
-        let mut l = AutoLock::new(0, Duration::ZERO);
+        let mut l = AutoLock::new(Duration::ZERO, Duration::ZERO);
         for s in 1..300 {
-            assert_eq!(l.tick(s * 1000, Duration::from_secs(s), false, &S), None);
+            assert_eq!(l.tick(secs(s), secs(s), false, &S), None);
         }
         assert_eq!(
-            l.tick(300_000, Duration::from_secs(300), false, &S),
+            l.tick(secs(300), secs(300), false, &S),
             Some(LockReason::Idle(5))
         );
     }
 
     #[test]
     fn input_restarts_the_idle_clock() {
-        let mut l = AutoLock::new(0, Duration::ZERO);
-        assert_eq!(l.tick(240_000, Duration::from_secs(240), false, &S), None);
-        assert_eq!(l.tick(241_000, Duration::from_secs(241), true, &S), None);
-        assert_eq!(l.tick(400_000, Duration::from_secs(400), false, &S), None);
+        let mut l = AutoLock::new(Duration::ZERO, Duration::ZERO);
+        assert_eq!(l.tick(secs(240), secs(240), false, &S), None);
+        assert_eq!(l.tick(secs(241), secs(241), true, &S), None);
+        assert_eq!(l.tick(secs(400), secs(400), false, &S), None);
         let never = WalletSettings {
             auto_lock_minutes: 0,
             lock_on_sleep: false,
         };
-        assert_eq!(
-            l.tick(9_000_000, Duration::from_secs(9_000), false, &never),
-            None
-        );
+        assert_eq!(l.tick(secs(9_000), secs(9_000), false, &never), None);
     }
 
     #[test]
     fn a_sleep_locks_or_counts_as_idle() {
-        let mut l = AutoLock::new(0, Duration::ZERO);
-        // The wall clock moved an hour, the monotonic one a second.
+        let mut l = AutoLock::new(Duration::ZERO, Duration::ZERO);
+        // The clock that counts sleep moved an hour, the other a second.
         assert_eq!(
-            l.tick(3_600_000, Duration::from_secs(1), false, &S),
+            l.tick(secs(1), secs(3_600), false, &S),
             Some(LockReason::Sleep)
         );
         let no_sleep_lock = WalletSettings {
             lock_on_sleep: false,
             ..S
         };
-        let mut l = AutoLock::new(0, Duration::ZERO);
+        let mut l = AutoLock::new(Duration::ZERO, Duration::ZERO);
         assert_eq!(
-            l.tick(3_600_000, Duration::from_secs(1), false, &no_sleep_lock),
+            l.tick(secs(1), secs(3_600), false, &no_sleep_lock),
             Some(LockReason::Idle(5))
         );
+    }
+
+    #[test]
+    fn clocks_never_go_back_and_awake_trails_total() {
+        let (a1, t1) = clocks();
+        let (a2, t2) = clocks();
+        assert!(a2 >= a1 && t2 >= t1);
+        // Allow a little skew between two separate reads.
+        assert!(a2 <= t2 + Duration::from_secs(1));
     }
 
     #[test]

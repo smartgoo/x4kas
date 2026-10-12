@@ -1057,7 +1057,9 @@ fn wallets(ui: &mut Ui, app: &mut App, cmd_tx: &CommandSender) {
         if settings != app.wallets.settings {
             // Shown at once; the controller saves it.
             app.wallets.settings = settings;
-            let _ = cmd_tx.send(UiCommand::Wallet(WalletCommand::Settings(settings)));
+            let _ = cmd_tx.send(UiCommand::Wallet(Box::new(WalletCommand::Settings(
+                settings,
+            ))));
         }
         ui.add_space(4.0);
         ui.label(RichText::new(format!("Saved in {}", WalletSettings::path().display())).weak());

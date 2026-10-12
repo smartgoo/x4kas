@@ -25,14 +25,14 @@ use super::widgets::{
 use x4kas_core::app::{ActiveConnection, App};
 use x4kas_core::controller::{CommandSender, UiCommand};
 use x4kas_core::format::{
-    format_sompi_exact, format_usd_exact, format_utc, parse_kas_to_sompi, shorten_middle,
-    sompi_to_usd, usd_to_sompi,
+    format_sompi_exact, format_usd_exact, format_utc, parse_kas_to_sompi, parse_usd,
+    shorten_middle, sompi_to_usd, usd_to_sompi,
 };
 use x4kas_core::wallet::{
-    AccountView, AutoLock, Chain, CoinControl, CreateWallet, GAP_LIMIT, HistoryKind, KeyView,
-    LabelKind, Outpoint, PaymentUri, PrivacyReport, PskbDone, PskbSummary, QrMatrix, Secret,
+    AccountView, Chain, CoinControl, CreateWallet, GAP_LIMIT, HistoryKind, KeyView, LabelKind,
+    MAX_FEE_RATE, Outpoint, PaymentUri, PrivacyReport, PskbDone, PskbSummary, QrMatrix, Secret,
     SendDraft, SendPreview, SendStatus, SendTarget, SendWarning, SyncView, UtxoRow, UtxoState,
-    WalletCommand, WalletNotice, WalletsState, address_groups, zeroize_string,
+    WalletCommand, WalletsState, address_groups, zeroize_string,
 };
 use x4kas_core::watch::validate_address;
 
@@ -71,12 +71,25 @@ impl Drop for Pw {
 }
 
 fn password_field(ui: &mut Ui, pw: &mut Pw, hint: &str) -> egui::Response {
-    ui.add(
+    secret_field(
+        ui,
         TextEdit::singleline(&mut pw.0)
             .password(true)
             .hint_text(hint)
             .desired_width(260.0),
     )
+}
+
+/// A text field holding a secret. egui's undo history keeps copies of what was typed,
+/// even in password mode (and Ctrl+Z would bring a password back once taken): it is
+/// dropped after every frame.
+fn secret_field(ui: &mut Ui, edit: TextEdit<'_>) -> egui::Response {
+    let r = ui.add(edit);
+    if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), r.id) {
+        state.clear_undoer();
+        state.store(ui.ctx(), r.id);
+    }
+    r
 }
 
 fn kas(sompi: u64) -> String {
@@ -257,14 +270,42 @@ enum Dialog {
     },
     /// Show a key's recovery secret (after its password), then ask words back.
     Backup(Box<BackupDialog>),
+    /// Sign or broadcast a PSKB whose summary is on show: what is confirmed is what goes.
+    PskbConfirm {
+        file: String,
+        account: String,
+        action: PskbAction,
+        text: String,
+        summary: Box<PskbSummary>,
+        password: Pw,
+        passphrase: Pw,
+        needs_passphrase: bool,
+    },
     /// The draft and the preview reviewed: what is signed is what was shown.
     ConfirmSend {
+        /// The wallet it sends from, fixed when it opened.
+        file: String,
         draft: SendDraft,
         preview: Box<SendPreview>,
         password: Pw,
         passphrase: Pw,
         needs_passphrase: bool,
     },
+}
+
+impl Dialog {
+    /// Whether it acts on the wallet (and account) on show, rather than on one it holds.
+    fn follows_selection(&self) -> bool {
+        !matches!(
+            self,
+            Dialog::Open { .. }
+                | Dialog::Create(_)
+                | Dialog::ImportFile { .. }
+                | Dialog::Delete { .. }
+                | Dialog::ConfirmSend { .. }
+                | Dialog::PskbConfirm { .. }
+        )
+    }
 }
 
 /// The backup dialog: the password first, then the secret on show, then (for a
@@ -337,7 +378,8 @@ pub struct WalletTab {
     /// asks again.
     history_seq: u64,
     /// The idle and sleep clock that locks the open wallets, with its monotonic base.
-    lock_clock: Option<(AutoLock, std::time::Instant)>,
+    /// The last `WalletsState::lock_seq` acted on.
+    lock_seen: u64,
     /// Wallets auto-lock closed, hidden until they report closed.
     locking: BTreeSet<String>,
     /// The receive card's payment request: an amount (KAS) and a message.
@@ -355,6 +397,10 @@ pub struct WalletTab {
     message: MessageForm,
     /// The Offline (PSKB) view.
     offline: OfflineForm,
+    /// The wallet and account on show when the open dialog first drew.
+    dialog_scope: Option<(Option<String>, Option<String>)>,
+    /// The account the Sign message view's address was filled for.
+    message_account: String,
 }
 
 #[derive(Default)]
@@ -373,14 +419,32 @@ struct MessageForm {
 struct OfflineForm {
     /// The PSKB pasted in (or made here).
     text: String,
-    password: Pw,
-    passphrase: Pw,
-    /// The request whose answer the view shows.
+    /// The request whose answer the view shows, and the account it was for.
     request: Option<u64>,
+    request_account: String,
+    /// The last bundle read (made or signed) here: its text, the account it was read
+    /// for and what it does. Signing and broadcasting take only this text, confirmed.
+    reviewed: Option<(String, String, PskbSummary)>,
+}
+
+impl OfflineForm {
+    /// The summary of the text in the field, read for `account`, if it was.
+    fn summary_for(&self, account: &str) -> Option<&PskbSummary> {
+        self.reviewed
+            .as_ref()
+            .filter(|(text, acc, _)| text == self.text.trim() && acc == account)
+            .map(|(_, _, s)| s)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PskbAction {
+    Sign,
+    Broadcast,
 }
 
 fn send(cmd_tx: &CommandSender, cmd: WalletCommand) {
-    let _ = cmd_tx.send(UiCommand::Wallet(cmd));
+    let _ = cmd_tx.send(UiCommand::Wallet(Box::new(cmd)));
 }
 
 impl WalletTab {
@@ -393,16 +457,10 @@ impl WalletTab {
         self.request_seq
     }
 
-    /// Lock (close) the open wallets after the idle period Settings sets, or when the
-    /// machine wakes from sleep. Called every frame, whatever the tab.
-    pub fn auto_lock(&mut self, ctx: &egui::Context, app: &mut App, cmd_tx: &CommandSender) {
-        let wall = x4kas_core::format::now_ms();
-        let (clock, base) = self.lock_clock.get_or_insert_with(|| {
-            (
-                AutoLock::new(wall, std::time::Duration::ZERO),
-                std::time::Instant::now(),
-            )
-        });
+    /// Auto-lock's GUI half, called every frame whatever the tab: count the user's input
+    /// for the controller's auto-lock task (which decides, frames or not), and when it
+    /// locked, drop typed passwords and shown phrases and hide the wallets it closes.
+    pub fn auto_lock(&mut self, ctx: &egui::Context, app: &mut App) {
         let input = ctx.input(|i| {
             i.events.iter().any(|e| {
                 matches!(
@@ -416,37 +474,34 @@ impl WalletTab {
                 )
             })
         });
+        if input {
+            app.wallets.input_seq = app.wallets.input_seq.wrapping_add(1);
+        }
         self.locking.retain(|f| app.wallets.open.contains_key(f));
-        let Some(reason) = clock.tick(wall, base.elapsed(), input, &app.wallets.settings) else {
-            return;
+        // A recovery phrase no backup dialog waits for (it was cancelled while the phrase
+        // was being decrypted) goes at once.
+        let awaited = match &self.dialog {
+            Some(Dialog::Backup(b)) => b.waiting,
+            _ => None,
         };
-        let open: Vec<String> = app
+        if app
             .wallets
-            .open
-            .keys()
-            .filter(|f| !self.locking.contains(*f))
-            .cloned()
-            .collect();
-        if open.is_empty() {
+            .revealed
+            .as_ref()
+            .is_some_and(|r| Some(r.request) != awaited)
+        {
+            app.wallets.revealed = None;
+        }
+        if app.wallets.lock_seq == self.lock_seen {
             return;
         }
-        for f in &open {
-            send(cmd_tx, WalletCommand::Close(f.clone()));
-        }
-        self.locking.extend(open);
-        // Typed passwords and shown phrases go with the wallets.
+        self.lock_seen = app.wallets.lock_seq;
         self.dialog = None;
+        self.dialog_scope = None;
+        self.message = MessageForm::default();
         app.wallets.revealed = None;
         app.wallets.generated_mnemonic = None;
-        tracing::info!("{}", reason.text());
-        app.wallets.push_notice(WalletNotice {
-            seq: 0,
-            wallet: String::new(),
-            account: None,
-            text: reason.text(),
-            txid: None,
-        });
-        app.mark_dirty();
+        self.locking.extend(app.wallets.open.keys().cloned());
     }
 
     /// Whether a wallet is open and not being locked.
@@ -1103,8 +1158,11 @@ impl WalletTab {
             let qr = QrMatrix::encode(&uri).map_err(|e| format!("{e:#}"));
             self.qr = Some((uri.clone(), qr));
         }
+        let valid = amount.is_ok();
         ui.horizontal_top(|ui| {
-            match self.qr.as_ref().map(|(_, q)| q) {
+            // No code, and no link, for an amount that doesn't read: one without the
+            // amount would ask for nothing.
+            match self.qr.as_ref().map(|(_, q)| q).filter(|_| valid) {
                 Some(Ok(qr)) => {
                     qr_code(ui, qr, QR_SIZE).on_hover_text(if uri == address {
                         "The receive address as a QR code"
@@ -1135,7 +1193,7 @@ impl WalletTab {
                 if let Err(e) = &amount {
                     ui.label(RichText::new(e).color(theme::ERROR));
                 }
-                if uri != address {
+                if valid && uri != address {
                     copy_value_of(ui, &shorten_middle(&uri, 28), &uri, "Copy the payment link");
                 }
             });
@@ -1645,6 +1703,7 @@ impl WalletTab {
             if !self.send.consolidate {
                 let multiple = self.send.outputs.len() > 1;
                 let mut remove = None;
+                let mut link_amount = false;
                 for (i, (to, amount)) in self.send.outputs.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("To").color(theme::LABEL));
@@ -1665,12 +1724,7 @@ impl WalletTab {
                             let price =
                                 app.market_data.as_ref().map(|m| m.price_usd).unwrap_or(0.0);
                             let other = if self.send.usd {
-                                amount
-                                    .trim()
-                                    .trim_start_matches('$')
-                                    .replace(',', "")
-                                    .parse::<f64>()
-                                    .ok()
+                                parse_usd(amount)
                                     .and_then(|v| usd_to_sompi(v, price))
                                     .map(|s| format!("≈ {} KAS", kas(s)))
                             } else {
@@ -1693,13 +1747,22 @@ impl WalletTab {
                         }
                     });
                     // A pasted payment link fills the address and, when it has one, the
-                    // amount.
+                    // amount: in KAS, so not while amounts are typed in USD (the link
+                    // stays as pasted until that's turned off).
                     if to.contains('?') {
                         match PaymentUri::parse(to) {
+                            Ok(uri) if uri.amount.is_some() && self.send.usd => {
+                                errors.push(format!(
+                                    "output {}: the payment link names its amount in KAS: turn off \
+                                     \"Amounts in USD\" to use it",
+                                    i + 1
+                                ));
+                            }
                             Ok(uri) => {
                                 *to = uri.address;
                                 if let Some(v) = uri.amount {
                                     *amount = kas(v);
+                                    link_amount = true;
                                 }
                             }
                             Err(e) => errors.push(format!("output {}: {e:#}", i + 1)),
@@ -1714,6 +1777,10 @@ impl WalletTab {
                 }
                 if let Some(i) = remove {
                     self.send.outputs.remove(i);
+                }
+                // A link's amount is what it asks for: never "everything".
+                if link_amount {
+                    self.send.max = false;
                 }
                 ui.horizontal(|ui| {
                     if ui.small_button("+ Output").clicked() {
@@ -1860,12 +1927,15 @@ impl WalletTab {
                     .as_ref()
                     .is_some_and(|(f, e)| f == file && e == d)
             });
+            // A preview counts only for the very draft it was made for (it carries it):
+            // never one that answers an earlier draft while the new estimate is on its way.
+            let current = draft.is_some() && fresh;
             match &status {
-                SendStatus::Estimated(p) if fresh => {
+                SendStatus::Estimated(p) if current && p.draft == draft => {
                     kv_grid(ui, "wallet_preview", |ui| {
                         kv(ui, "Amount", kas_usd(app, p.amount));
                         kv(ui, "Fees", kas_usd(app, p.fees));
-                        kv(ui, "Total", kas_usd(app, p.amount + p.fees));
+                        kv(ui, "Total", kas_usd(app, p.amount.saturating_add(p.fees)));
                         kv(ui, "Inputs", format!("{} UTXOs", p.utxos));
                         kv(ui, "Mass", p.mass.to_string());
                         if let Some(t) = p.selected_total {
@@ -1887,7 +1957,7 @@ impl WalletTab {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if !a.watch_only && ui.add(primary_button("Review and send…")).clicked() {
-                            review = Some(p.clone());
+                            review = Some((**p).clone());
                         }
                         let pskb = if a.watch_only {
                             ui.add(primary_button("Create unsigned PSKB"))
@@ -1901,7 +1971,7 @@ impl WalletTab {
                             )
                             .clicked()
                         {
-                            make_pskb = Some(p.clone());
+                            make_pskb = Some((**p).clone());
                         }
                     });
                 }
@@ -1935,6 +2005,29 @@ impl WalletTab {
                 SendStatus::Failed(e) => {
                     ui.label(RichText::new(format!("The send failed: {e}")).color(theme::ERROR));
                 }
+                SendStatus::PartlySent { txids, error } => {
+                    ui.label(
+                        RichText::new(format!(
+                            "The send stopped partway: {} transaction(s) went out, the rest \
+                             didn't. {error}",
+                            txids.len()
+                        ))
+                        .color(theme::ERROR),
+                    );
+                    for t in txids {
+                        transaction_id(ui, t);
+                    }
+                    ui.label(
+                        RichText::new(
+                            "Those moved funds within the account only. Check the history, \
+                             then send again.",
+                        )
+                        .weak(),
+                    );
+                    if ui.button("New send").clicked() {
+                        self.send = SendForm::default();
+                    }
+                }
                 _ if draft.is_none() => placeholder(ui, "Fill in a destination and an amount"),
                 _ => placeholder(ui, "Estimating…"),
             }
@@ -1961,6 +2054,7 @@ impl WalletTab {
         {
             let needs_passphrase = needs_passphrase(app, file, a);
             self.dialog = Some(Dialog::ConfirmSend {
+                file: file.to_string(),
                 draft: d,
                 preview: Box::new(preview),
                 password: Pw::default(),
@@ -1983,16 +2077,27 @@ impl WalletTab {
             FeeChoice::Custom => match f.custom_rate.trim() {
                 "" => None,
                 s => match s.parse::<f64>() {
-                    Ok(r) if r >= 1.0 => Some(r),
+                    Ok(r) if r.is_finite() && (1.0..=MAX_FEE_RATE).contains(&r) => Some(r),
                     _ => {
-                        errors.push("The custom fee rate must be a number of at least 1".into());
+                        errors.push(format!(
+                            "The custom fee rate must be a number from 1 to {MAX_FEE_RATE}"
+                        ));
                         return None;
                     }
                 },
             },
-            FeeChoice::Low => app.wallets.fee_rates.map(|r| r.low),
-            FeeChoice::Normal => app.wallets.fee_rates.map(|r| r.normal),
-            FeeChoice::Priority => app.wallets.fee_rates.map(|r| r.priority),
+            // A level picked is that level's rate, never the minimum in its place.
+            level => match app.wallets.fee_rates {
+                Some(r) => Some(match level {
+                    FeeChoice::Low => r.low,
+                    FeeChoice::Priority => r.priority,
+                    _ => r.normal,
+                }),
+                None => {
+                    errors.push("Waiting for the node's fee estimate".into());
+                    return None;
+                }
+            },
         };
         let priority_fee = match f.priority_fee.trim() {
             "" => 0,
@@ -2025,14 +2130,9 @@ impl WalletTab {
                     return None;
                 }
                 let sompi = if f.usd {
-                    amount
-                        .trim()
-                        .trim_start_matches('$')
-                        .replace(',', "")
-                        .parse::<f64>()
-                        .ok()
+                    parse_usd(amount)
                         .and_then(|v| usd_to_sompi(v, price))
-                        .map(|v| v as i64)
+                        .and_then(|v| i64::try_from(v).ok())
                 } else {
                     parse_kas_to_sompi(amount)
                 };
@@ -2249,6 +2349,12 @@ impl WalletTab {
                     )
                     .weak(),
                 );
+                // The address follows the account on show.
+                let account_key = format!("{file}/{}", a.id);
+                if self.message_account != account_key {
+                    self.message_account = account_key;
+                    self.message.address.clear();
+                }
                 let f = &mut self.message;
                 if f.address.is_empty()
                     && let Some(r) = &a.receive_address
@@ -2379,23 +2485,35 @@ impl WalletTab {
             .as_ref()
             .filter(|o| Some(o.request) == self.offline.request)
             .cloned();
-        // A bundle made or signed here replaces the text, ready for the next step.
-        if let Some(Ok(PskbDone::Bundle { text, .. })) = outcome.as_ref().map(|o| &o.result)
-            && self.offline.text.trim() != text
+        // A bundle made, read or signed here: its text replaces the field (ready for the
+        // next step) and its summary is the reviewed one for that text.
+        if let Some(Ok(PskbDone::Bundle { text, summary })) = outcome.as_ref().map(|o| &o.result)
+            && self
+                .offline
+                .reviewed
+                .as_ref()
+                .is_none_or(|(t, acc, _)| t != text || *acc != self.offline.request_account)
         {
             self.offline.text = text.clone();
+            self.offline.reviewed = Some((
+                text.clone(),
+                self.offline.request_account.clone(),
+                summary.clone(),
+            ));
         }
         let connected = app
             .wallets
             .open
             .get(file)
             .is_some_and(|w| w.sync == SyncView::Synced);
+        let reviewed = self.offline.summary_for(&a.id).cloned();
+        let mut confirm: Option<PskbAction> = None;
         card(ui, "Offline signing (PSKB)", |ui| {
             ui.label(
                 RichText::new(
                     "1. Make the unsigned bundle from Send (a watch-only account can). \
-                     2. On the machine with the key, open the same wallet, paste it here and sign. \
-                     3. Back online, paste the signed bundle and broadcast it.",
+                     2. On the machine with the key, open the same wallet, paste it here, read it \
+                     and sign. 3. Back online, paste the signed bundle, read it and broadcast it.",
                 )
                 .weak(),
             );
@@ -2414,32 +2532,10 @@ impl WalletTab {
                 {
                     self.request_seq += 1;
                     self.offline.request = Some(self.request_seq);
+                    self.offline.request_account = a.id.clone();
                     send(
                         cmd_tx,
                         WalletCommand::PskbRead {
-                            request: self.request_seq,
-                            file: file.into(),
-                            text: self.offline.text.clone(),
-                        },
-                    );
-                }
-                if has_text {
-                    copy_value_of(ui, "Copy", self.offline.text.trim(), "Copy the bundle");
-                }
-                if ui
-                    .add_enabled(has_text && connected, Button::new("Broadcast"))
-                    .on_hover_text(if connected {
-                        "Submit the signed bundle's transactions"
-                    } else {
-                        "Needs the wallet synced with a node"
-                    })
-                    .clicked()
-                {
-                    self.request_seq += 1;
-                    self.offline.request = Some(self.request_seq);
-                    send(
-                        cmd_tx,
-                        WalletCommand::PskbBroadcast {
                             request: self.request_seq,
                             file: file.into(),
                             account: a.id.clone(),
@@ -2447,48 +2543,82 @@ impl WalletTab {
                         },
                     );
                 }
-            });
-            if !a.watch_only {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    password_field(ui, &mut self.offline.password, "wallet password");
-                    if needs_passphrase {
-                        password_field(ui, &mut self.offline.passphrase, "BIP39 passphrase");
-                    }
-                    let ok = has_text && !self.offline.password.is_empty();
+                if has_text {
+                    copy_value_of(ui, "Copy", self.offline.text.trim(), "Copy the bundle");
+                }
+                let can_broadcast = connected && reviewed.as_ref().is_some_and(|s| s.is_signed());
+                if ui
+                    .add_enabled(can_broadcast, Button::new("Broadcast…"))
+                    .on_hover_text(if !connected {
+                        "Needs the wallet synced with a node"
+                    } else if reviewed.is_none() {
+                        "Read the bundle first"
+                    } else {
+                        "Submit the signed bundle's transactions, after a last look"
+                    })
+                    .clicked()
+                {
+                    confirm = Some(PskbAction::Broadcast);
+                }
+                if !a.watch_only {
+                    let refusal = reviewed.as_ref().and_then(|s| s.refusal());
+                    let can_sign = reviewed.is_some() && refusal.is_none();
                     if ui
-                        .add_enabled(ok, primary_button("Sign"))
-                        .on_hover_text(format!(
-                            "Sign with {}'s keys (no node needed)",
-                            a.display_name()
-                        ))
+                        .add_enabled(can_sign, primary_button("Sign…"))
+                        .on_hover_text(match (&reviewed, &refusal) {
+                            (None, _) => "Read the bundle first".to_string(),
+                            (_, Some(why)) => format!("Won't sign: {why}"),
+                            _ => format!(
+                                "Sign with {}'s keys (no node needed), after a last look",
+                                a.display_name()
+                            ),
+                        })
                         .clicked()
                     {
-                        self.request_seq += 1;
-                        self.offline.request = Some(self.request_seq);
-                        send(
-                            cmd_tx,
-                            WalletCommand::PskbSign {
-                                request: self.request_seq,
-                                file: file.into(),
-                                account: a.id.clone(),
-                                text: self.offline.text.clone(),
-                                wallet_secret: self.offline.password.take(),
-                                payment_secret: needs_passphrase
-                                    .then(|| self.offline.passphrase.take()),
-                            },
-                        );
+                        confirm = Some(PskbAction::Sign);
                     }
-                });
+                }
+            });
+            if has_text && reviewed.is_none() && self.offline.reviewed.is_some() {
+                ui.label(RichText::new("The text changed since it was read: read it again").weak());
             }
         });
+        if let Some(action) = confirm
+            && let Some(summary) = reviewed.clone()
+        {
+            self.dialog = Some(Dialog::PskbConfirm {
+                file: file.to_string(),
+                account: a.id.clone(),
+                action,
+                text: self.offline.text.trim().to_string(),
+                summary: Box::new(summary),
+                password: Pw::default(),
+                passphrase: Pw::default(),
+                needs_passphrase,
+            });
+        }
         ui.add_space(CARD_GAP);
         card(ui, "Bundle", |ui| match outcome.map(|o| o.result) {
-            Some(Ok(PskbDone::Bundle { summary, .. })) => pskb_summary(ui, app, &summary),
-            Some(Ok(PskbDone::Broadcast { txids })) => {
-                ui.label(RichText::new("Broadcast").color(theme::OK));
+            Some(Ok(PskbDone::Bundle { .. })) if reviewed.is_some() => {
+                if let Some(s) = &reviewed {
+                    pskb_summary(ui, app, s);
+                }
+            }
+            Some(Ok(PskbDone::Bundle { .. })) => {
+                placeholder(ui, "The text changed since it was read: read it again")
+            }
+            Some(Ok(PskbDone::Broadcast { txids, error })) => {
+                if error.is_none() {
+                    ui.label(RichText::new("Broadcast").color(theme::OK));
+                }
                 for t in &txids {
                     transaction_id(ui, t);
+                }
+                if let Some(e) = error {
+                    ui.label(
+                        RichText::new(format!("Stopped after {} transaction(s): {e}", txids.len()))
+                            .color(theme::ERROR),
+                    );
                 }
             }
             Some(Err(e)) => {
@@ -2503,8 +2633,28 @@ impl WalletTab {
 
     fn dialogs(&mut self, ctx: &egui::Context, app: &mut App, cmd_tx: &CommandSender, close: bool) {
         let Some(mut dialog) = self.dialog.take() else {
+            self.dialog_scope = None;
             return;
         };
+        // A dialog acting on the wallet and account on show closes when another is
+        // picked (the sidebar stays clickable), so it never acts on one it didn't show.
+        let scope = (
+            app.wallets.selected.clone(),
+            app.wallets
+                .selected
+                .as_ref()
+                .and_then(|f| app.wallets.selected_account.get(f).cloned()),
+        );
+        if dialog.follows_selection() {
+            match &self.dialog_scope {
+                Some(s) if *s != scope => {
+                    self.dialog_scope = None;
+                    return;
+                }
+                Some(_) => {}
+                None => self.dialog_scope = Some(scope),
+            }
+        }
         let file = app.wallets.selected.clone().unwrap_or_default();
         let mut keep = true;
         let window = |title: &str| {
@@ -2577,7 +2727,8 @@ impl WalletTab {
             } => {
                 keep = modal_window(ctx, window("Add a key"), close, |ui| {
                     ui.label("The mnemonic (12 or 24 words):");
-                    ui.add(
+                    secret_field(
+                        ui,
                         TextEdit::multiline(&mut mnemonic.0)
                             .password(true)
                             .desired_rows(2)
@@ -2929,7 +3080,11 @@ impl WalletTab {
                     .speed_up
                     .clone()
                     .filter(|s| &s.txid == txid && s.file == file);
-                let parsed = rate.trim().parse::<f64>().ok().filter(|r| *r >= 1.0);
+                let parsed = rate
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|r| r.is_finite() && (1.0..=MAX_FEE_RATE).contains(r));
                 // Work the fees out again for each new rate.
                 if let Some(r) = parsed
                     && *estimated != Some(r)
@@ -2944,6 +3099,7 @@ impl WalletTab {
                             txid: txid.clone(),
                             fee_rate: r,
                             secrets: None,
+                            expected_fees: None,
                         },
                     );
                 }
@@ -2989,9 +3145,13 @@ impl WalletTab {
                             password_field(ui, passphrase, "BIP39 passphrase");
                         }
                         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        let ready = state
+                        // The fees on show are this rate's: they're what gets signed.
+                        let shown_fees = state
                             .as_ref()
-                            .is_some_and(|s| !s.busy && s.fees.is_some() && s.error.is_none())
+                            .filter(|s| !s.busy && s.error.is_none() && Some(s.fee_rate) == parsed)
+                            .and_then(|s| s.fees)
+                            .map(|(_, new)| new);
+                        let ready = shown_fees.is_some()
                             && parsed.is_some()
                             && *estimated == parsed
                             && !password.is_empty();
@@ -3013,6 +3173,7 @@ impl WalletTab {
                                             password.take(),
                                             needs_passphrase.then(|| passphrase.take()),
                                         )),
+                                        expected_fees: shown_fees,
                                     },
                                 );
                             }
@@ -3034,48 +3195,124 @@ impl WalletTab {
                     app.wallets.revealed = None;
                 }
             }
+            Dialog::PskbConfirm {
+                file,
+                account,
+                action,
+                text,
+                summary,
+                password,
+                passphrase,
+                needs_passphrase,
+            } => {
+                let title = match action {
+                    PskbAction::Sign => "Sign this bundle?",
+                    PskbAction::Broadcast => "Broadcast this bundle?",
+                };
+                let account_name = app
+                    .wallets
+                    .open
+                    .get(file.as_str())
+                    .and_then(|w| w.account(account))
+                    .map(|a| a.display_name())
+                    .unwrap_or_else(|| "(account not open)".into());
+                keep = modal_window(ctx, window(title), close, |ui| {
+                    kv_grid(ui, "pskb_confirm", |ui| {
+                        kv(ui, "Account", format!("{account_name} ({file})"));
+                    });
+                    pskb_summary(ui, app, summary);
+                    ui.add_space(6.0);
+                    let sign = *action == PskbAction::Sign;
+                    let mut enter = false;
+                    if sign {
+                        let r = password_field(ui, password, "wallet password");
+                        if *needs_passphrase {
+                            password_field(ui, passphrase, "BIP39 passphrase");
+                        }
+                        enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    }
+                    ui.horizontal(|ui| {
+                        let ok = if sign {
+                            !password.is_empty() && summary.refusal().is_none()
+                        } else {
+                            summary.is_signed()
+                        };
+                        let label = if sign { "Sign" } else { "Broadcast" };
+                        if (ui.add_enabled(ok, primary_button(label)).clicked() || (enter && ok))
+                            && ok
+                        {
+                            self.request_seq += 1;
+                            self.offline.request = Some(self.request_seq);
+                            self.offline.request_account = account.clone();
+                            let request = self.request_seq;
+                            let reviewed = summary.clone();
+                            let cmd = if sign {
+                                WalletCommand::PskbSign {
+                                    request,
+                                    file: file.clone(),
+                                    account: account.clone(),
+                                    text: text.clone(),
+                                    reviewed,
+                                    wallet_secret: password.take(),
+                                    payment_secret: needs_passphrase.then(|| passphrase.take()),
+                                }
+                            } else {
+                                WalletCommand::PskbBroadcast {
+                                    request,
+                                    file: file.clone(),
+                                    account: account.clone(),
+                                    text: text.clone(),
+                                    reviewed,
+                                }
+                            };
+                            send(cmd_tx, cmd);
+                            keep = false;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                    });
+                }) && keep;
+            }
             Dialog::ConfirmSend {
+                file,
                 draft,
                 preview,
                 password,
                 passphrase,
                 needs_passphrase,
             } => {
+                let file = file.clone();
                 let preview = Some((**preview).clone());
+                // The account the draft spends from, whatever the sidebar shows now.
                 let account = app
                     .wallets
-                    .selected_account_of(&file)
+                    .open
+                    .get(&file)
+                    .and_then(|w| w.account(&draft.account))
                     .map(|a| a.display_name())
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| "(account not open)".into());
                 keep = modal_window(ctx, window("Confirm send"), close, |ui| {
                     kv_grid(ui, "wallet_confirm", |ui| {
                         kv(ui, "From", format!("{account} ({file})"));
-                        match &draft.target {
-                            SendTarget::Outputs(o) => {
-                                for (a, v) in o {
-                                    kv_with(ui, "To", |ui| {
-                                        address(ui, a);
-                                        ui.label(format!("{} KAS", kas(*v)));
-                                    });
-                                }
-                            }
-                            SendTarget::Max(a) => kv_with(ui, "To", |ui| {
+                        // The outputs as generated: what gets signed.
+                        let max = matches!(draft.target, SendTarget::Max(_));
+                        for (a, v) in preview.iter().flat_map(|p| &p.payments) {
+                            kv_with(ui, "To", |ui| {
                                 address(ui, a);
                                 ui.label(format!(
-                                    "{} KAS (max)",
-                                    preview
-                                        .as_ref()
-                                        .map(|p| kas(p.amount))
-                                        .unwrap_or("—".into())
+                                    "{} KAS{}",
+                                    kas(*v),
+                                    if max { " (max)" } else { "" }
                                 ));
-                            }),
-                            SendTarget::Consolidate => {
-                                kv(ui, "To", "this account's change address")
-                            }
+                            });
+                        }
+                        if matches!(draft.target, SendTarget::Consolidate) {
+                            kv(ui, "To", "this account's change address");
                         }
                         if let Some(p) = &preview {
                             kv(ui, "Fees", kas_usd(app, p.fees));
-                            kv(ui, "Total", kas_usd(app, p.amount + p.fees));
+                            kv(ui, "Total", kas_usd(app, p.amount.saturating_add(p.fees)));
                             kv(ui, "Transactions", p.transactions.to_string());
                         }
                         kv(
@@ -3088,11 +3325,11 @@ impl WalletTab {
                             },
                         );
                     });
-                    let destinations: Vec<&String> = match &draft.target {
-                        SendTarget::Outputs(o) => o.iter().map(|(a, _)| a).collect(),
-                        SendTarget::Max(a) => vec![a],
-                        SendTarget::Consolidate => Vec::new(),
-                    };
+                    let destinations: Vec<&String> = preview
+                        .iter()
+                        .flat_map(|p| &p.payments)
+                        .map(|(a, _)| a)
+                        .collect();
                     if !destinations.is_empty() {
                         ui.add_space(6.0);
                         ui.label(
@@ -3148,6 +3385,8 @@ impl WalletTab {
         }
         if keep {
             self.dialog = Some(dialog);
+        } else {
+            self.dialog_scope = None;
         }
     }
 
@@ -3166,7 +3405,7 @@ impl WalletTab {
             if let Some(r) = app.wallets.revealed.take_if(|r| r.request == request) {
                 b.shown = Some((r.kind, Pw(r.text.clone())));
                 b.waiting = None;
-            } else if let Some(e) = app.wallets.error.take() {
+            } else if let Some((_, e)) = app.wallets.reveal_error.take_if(|(r, _)| *r == request) {
                 b.error = Some(e);
                 b.waiting = None;
             }
@@ -3397,7 +3636,8 @@ impl WalletTab {
                     }
                 } else {
                     ui.label("The mnemonic (12 or 24 words):");
-                    ui.add(
+                    secret_field(
+                        ui,
                         TextEdit::multiline(&mut w.mnemonic.0)
                             .password(true)
                             .desired_rows(2)
@@ -3538,9 +3778,26 @@ impl WalletTab {
                                     w.error = Some(String::new());
                                 }
                             }
-                            _ => {}
+                            (None, None) => {
+                                ui.label(
+                                    RichText::new(
+                                        "No used account found: account 0 is created. Add \
+                                         others later with + Account at a chosen index.",
+                                    )
+                                    .color(theme::WARN),
+                                );
+                            }
                         },
                         None => placeholder(ui, "Looking for accounts…"),
+                    }
+                    if let Some(searched) = app
+                        .wallets
+                        .discovery
+                        .as_ref()
+                        .filter(|d| d.request == req)
+                        .and_then(|d| d.searched.as_deref())
+                    {
+                        ui.label(RichText::new(format!("Searched {searched}.")).weak());
                     }
                 }
                 let n = w
@@ -3691,9 +3948,12 @@ fn privacy_lines(ui: &mut Ui, report: &PrivacyReport) {
     }
 }
 
+/// What a bundle does: every transaction's outputs, those paying outside the account
+/// first-class (with the address in groups to check), the account's own (change) marked.
 fn pskb_summary(ui: &mut Ui, app: &App, s: &PskbSummary) {
+    let n = s.transactions.len();
     kv_grid(ui, "pskb_summary", |ui| {
-        kv(ui, "Transactions", s.transactions.to_string());
+        kv(ui, "Transactions", n.to_string());
         kv(
             ui,
             "Inputs",
@@ -3704,14 +3964,49 @@ fn pskb_summary(ui: &mut Ui, app: &App, s: &PskbSummary) {
                 kas_usd(app, s.input_total)
             ),
         );
-        for (a, v) in &s.outputs {
-            kv_with(ui, "Pays", |ui| {
-                address(ui, a);
-                ui.label(kas_usd(app, *v));
-            });
+        for (i, t) in s.transactions.iter().enumerate() {
+            for o in &t.outputs {
+                let label = match (n > 1, o.own) {
+                    (true, true) => format!("Tx {} change", i + 1),
+                    (true, false) => format!("Tx {} pays", i + 1),
+                    (false, true) => "Change".to_string(),
+                    (false, false) => "Pays".to_string(),
+                };
+                kv_with(ui, &label, |ui| {
+                    if o.address.starts_with('(') {
+                        ui.label(RichText::new(&o.address).color(theme::WARN));
+                    } else {
+                        address(ui, &o.address);
+                    }
+                    let amount = kas_usd(app, o.amount);
+                    if o.own {
+                        ui.label(RichText::new(format!("{amount} (this account)")).weak());
+                    } else {
+                        ui.label(amount);
+                    }
+                });
+            }
         }
         kv(ui, "Fees", kas_usd(app, s.fees));
     });
+    let external: Vec<_> = s.external_outputs().collect();
+    if !external.is_empty() {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Check every group of each address it pays against the one you were given:",
+            )
+            .color(theme::LABEL),
+        );
+        for o in external {
+            if !o.address.starts_with('(') {
+                address_in_groups(ui, &o.address);
+            }
+        }
+    }
+    if let Some(why) = s.refusal() {
+        ui.label(RichText::new(format!("⚠ This account won't sign it: {why}")).color(theme::ERROR));
+    }
     let (text, color) = if s.is_signed() {
         ("Signed: ready to broadcast", theme::OK)
     } else if s.signed_inputs > 0 {

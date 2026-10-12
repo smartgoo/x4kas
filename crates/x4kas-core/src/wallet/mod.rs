@@ -20,13 +20,14 @@ pub use commands::{EstimateGenerations, WalletCommand};
 pub use kaspa_wallet_core::prelude::Secret;
 pub use meta::{LabelKind, WalletLabels};
 pub use privacy::PrivacyReport;
-pub use pskb::PskbSummary;
+pub use pskb::{PskbOutput, PskbSummary, PskbTransaction};
 pub use receive::{GAP_LIMIT, PaymentUri, QrMatrix, address_groups};
 pub use service::{
-    CoinControl, CreateWallet, SendDraft, SendTarget, WalletRegistry, file_name_for,
-    generate_mnemonic, init_storage, storage_dir, validate_mnemonic,
+    CoinControl, CreateWallet, DISCOVER_ACCOUNTS, DISCOVER_ADDRESSES, Discovery, MAX_FEE_RATE,
+    SendDraft, SendResult, SendTarget, WalletRegistry, file_name_for, generate_mnemonic,
+    init_storage, storage_dir, validate_mnemonic,
 };
-pub use settings::{AUTO_LOCK_CHOICES, AutoLock, LockReason, WalletSettings};
+pub use settings::{AUTO_LOCK_CHOICES, AutoLock, LockReason, WalletSettings, clocks};
 pub use state::*;
 
 /// The wallets folder's name under the data directory (kept by a reset).

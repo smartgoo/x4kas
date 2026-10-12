@@ -145,7 +145,7 @@ pub enum UiCommand {
     },
     LogSearchCancel,
     /// A wallet request: run in a task of its own, the outcome in `app.wallets`.
-    Wallet(crate::wallet::WalletCommand),
+    Wallet(Box<crate::wallet::WalletCommand>),
     /// Tear everything down; the sender is notified once state has been saved.
     Shutdown(oneshot::Sender<()>),
 }
@@ -294,6 +294,11 @@ pub fn spawn(
                 .network
         }
     };
+    let mut app_tasks = args.app_tasks;
+    // Auto-lock runs here, not in the GUI's frames: a minimized window draws none. It
+    // closes through the command channel (a weak sender, so it never keeps the channel
+    // open), so a close runs as any wallet request and shutdown waits for it.
+    app_tasks.push(rt.spawn(auto_lock(app.clone(), tx.downgrade())));
     let controller = Controller {
         wallets: crate::wallet::WalletRegistry::new(app.clone(), wallet_network),
         wallet_estimates: Default::default(),
@@ -312,10 +317,56 @@ pub fn spawn(
         log_tasks: tokio::task::JoinSet::new(),
         log_cancel: LogCancel::default(),
         log_find_generation: 0,
-        app_tasks: args.app_tasks,
+        app_tasks,
     };
     rt.spawn(controller.run(rx));
     tx
+}
+
+/// Lock (close) the open wallets after the idle period the wallet settings set, or when
+/// the machine wakes from sleep. Input is what the GUI counts in
+/// `WalletsState::input_seq`; a lock bumps `lock_seq` for the GUI to drop its secrets.
+async fn auto_lock(app: Arc<RwLock<App>>, commands: mpsc::WeakUnboundedSender<UiCommand>) {
+    use crate::wallet::{AutoLock, WalletCommand, WalletNotice, clocks};
+    let (awake, total) = clocks();
+    let mut clock = AutoLock::new(awake, total);
+    let mut seen_input = app.read().await.wallets.input_seq;
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let (awake, total) = clocks();
+        let mut a = app.write().await;
+        let input = a.wallets.input_seq != seen_input;
+        seen_input = a.wallets.input_seq;
+        let Some(reason) = clock.tick(awake, total, input, &a.wallets.settings) else {
+            continue;
+        };
+        // Shown phrases go, wallets open or not (a create wizard may be showing new
+        // words); the GUI drops typed passwords on `lock_seq`.
+        a.wallets.lock_seq += 1;
+        a.wallets.revealed = None;
+        a.wallets.generated_mnemonic = None;
+        let open: Vec<String> = a.wallets.open.keys().cloned().collect();
+        if !open.is_empty() {
+            tracing::info!("{}", reason.text());
+            a.wallets.push_notice(WalletNotice {
+                seq: 0,
+                wallet: String::new(),
+                account: None,
+                text: reason.text(),
+                txid: None,
+            });
+        }
+        a.mark_dirty();
+        drop(a);
+        let Some(tx) = commands.upgrade() else {
+            return;
+        };
+        for file in open {
+            let _ = tx.send(UiCommand::Wallet(Box::new(WalletCommand::Close(file))));
+        }
+    }
 }
 
 impl Controller {
@@ -433,7 +484,7 @@ impl Controller {
                     self.log_search(files, text, min).await
                 }
                 UiCommand::LogSearchCancel => self.log_cancel.search.store(true, Ordering::Relaxed),
-                UiCommand::Wallet(cmd) => self.wallet_command(cmd),
+                UiCommand::Wallet(cmd) => self.wallet_command(*cmd),
                 UiCommand::Shutdown(done) => {
                     tracing::info!("shutting down");
                     let started = Instant::now();
@@ -461,12 +512,51 @@ impl Controller {
     fn wallet_command(&mut self, cmd: crate::wallet::WalletCommand) {
         tracing::debug!(command = cmd.kind(), "wallet command");
         while self.wallet_tasks.try_join_next().is_some() {}
-        self.wallet_tasks.spawn(crate::wallet::commands::run(
+        let kind = cmd.kind();
+        let file = cmd.file().map(str::to_string);
+        let app = self.app.clone();
+        let run = crate::wallet::commands::run(
             self.wallets.clone(),
             self.app.clone(),
             self.wallet_estimates.clone(),
             cmd,
-        ));
+        );
+        self.wallet_tasks.spawn(async move {
+            use futures::FutureExt;
+            // A panic (in the SDK, say) must not leave the request looking in progress.
+            // Only this request's wallet is touched: another wallet's send may be
+            // submitting, and calling it failed could have it sent twice.
+            if std::panic::AssertUnwindSafe(run).catch_unwind().await.is_err() {
+                tracing::error!(command = kind, "wallet request panicked");
+                let mut a = app.write().await;
+                a.wallets.error = Some(format!("The wallet request ({kind}) failed unexpectedly; see the log"));
+                let key = file.clone().unwrap_or_default();
+                if let Some(status) = a.wallets.send.get_mut(&key) {
+                    match (kind, &*status) {
+                        ("Send", crate::wallet::SendStatus::Sending { .. }) => {
+                            *status = crate::wallet::SendStatus::Failed(
+                                "the request failed unexpectedly: check the history before sending again".into(),
+                            )
+                        }
+                        ("Estimate", crate::wallet::SendStatus::Estimating) => {
+                            *status = crate::wallet::SendStatus::EstimateFailed(
+                                "the estimate failed unexpectedly; see the log".into(),
+                            )
+                        }
+                        _ => {}
+                    }
+                }
+                a.wallets.busy.remove(&key);
+                if kind == "SpeedUp"
+                    && let Some(s) = a.wallets.speed_up.as_mut()
+                    && Some(&s.file) == file.as_ref()
+                {
+                    s.busy = false;
+                    s.error = Some("the request failed unexpectedly: check the history".into());
+                }
+                a.mark_dirty();
+            }
+        });
     }
 
     /// Let the wallet requests in progress finish (a send, a file being written), up to a

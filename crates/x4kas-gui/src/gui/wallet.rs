@@ -856,8 +856,7 @@ impl WalletTab {
                 ui.add_space(ui.text_style_height(&egui::TextStyle::Body));
                 ui.label(
                     RichText::new(
-                        "Wallets are HD (BIP32/BIP44) built using rusty-kaspa's wallet SDK, stored \
-                         encrypted in ~/.x4kas/wallets/",
+                        "Wallets are HD (BIP32/BIP44) built using rusty-kaspa's wallet SDK",
                     )
                     .weak(),
                 );
@@ -919,12 +918,12 @@ impl WalletTab {
                 ui.horizontal(|ui| {
                     let (text, color) = sync_chip(&wallet.sync);
                     ui.label(RichText::new(text).color(color));
+                    ui.label(RichText::new(format!("| {}", wallet.network)).weak());
                     if app.connection == ActiveConnection::Resolver {
                         ui.label(RichText::new("| public node ⚠").color(theme::WARN))
                             .on_hover_text(RESOLVER_PRIVACY);
                     }
                 });
-                ui.label(RichText::new(&wallet.network).weak());
                 let total = wallet.total();
                 for (i, key) in wallet.keys.iter().enumerate() {
                     if key.backed_up {
@@ -2388,13 +2387,6 @@ impl WalletTab {
                     placeholder(ui, "A watch-only account has no keys to sign with.");
                     return;
                 }
-                ui.label(
-                    RichText::new(
-                        "Proves you control an address: the signature checks against the \
-                         address alone.",
-                    )
-                    .weak(),
-                );
                 // The address follows the account on show.
                 let account_key = format!("{file}/{}", a.id);
                 if self.message_account != account_key {
@@ -2557,9 +2549,10 @@ impl WalletTab {
         card(ui, "Offline signing (PSKB)", |ui| {
             ui.label(
                 RichText::new(
-                    "1. Make the unsigned bundle from Send (a watch-only account can). \
+                    "1. Make the unsigned bundle from Send (a watch-only account can).\n\
                      2. On the machine with the key, open the same wallet, paste it here, read it \
-                     and sign. 3. Back online, paste the signed bundle, read it and broadcast it.",
+                     and sign.\n\
+                     3. Back online, paste the signed bundle, read it and broadcast it.",
                 )
                 .weak(),
             );

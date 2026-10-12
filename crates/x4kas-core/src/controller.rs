@@ -374,6 +374,15 @@ impl Controller {
             }
         };
         self.load_alerts(&network).await;
+        {
+            let (settings, warning) = crate::wallet::WalletSettings::load();
+            if let Some(w) = &warning {
+                tracing::warn!("{w}");
+            }
+            let mut app = self.app.write().await;
+            app.wallets.settings = settings;
+            app.wallets.settings_error = warning;
+        }
         self.wallets.refresh_files().await;
         // Connect on startup if `--url` was given; otherwise wait for the user to pick.
         self.connect_remote().await;

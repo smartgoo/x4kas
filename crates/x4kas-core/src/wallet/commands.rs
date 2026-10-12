@@ -112,6 +112,21 @@ pub enum WalletCommand {
         count: u64,
     },
     FeeRates,
+    /// Decrypt a key's recovery secret for a backup (`App.wallets.revealed`).
+    RevealSecret {
+        request: u64,
+        file: String,
+        key_id: String,
+        wallet_secret: Secret,
+        payment_secret: Option<Secret>,
+    },
+    /// The user confirmed writing a key's recovery secret down.
+    MarkBackedUp {
+        file: String,
+        key_id: String,
+    },
+    /// Save the wallets' settings (auto-lock) and apply them.
+    Settings(super::WalletSettings),
 }
 
 impl WalletCommand {
@@ -139,6 +154,9 @@ impl WalletCommand {
             WalletCommand::Send { .. } => "Send",
             WalletCommand::History { .. } => "History",
             WalletCommand::FeeRates => "FeeRates",
+            WalletCommand::RevealSecret { .. } => "RevealSecret",
+            WalletCommand::MarkBackedUp { .. } => "MarkBackedUp",
+            WalletCommand::Settings(_) => "Settings",
         }
     }
 }
@@ -473,6 +491,51 @@ pub async fn run(
                 a.wallets.fee_rates = Some(rates);
                 a.mark_dirty();
             }
+        }
+        WalletCommand::RevealSecret {
+            request,
+            file,
+            key_id,
+            wallet_secret,
+            payment_secret,
+        } => match reg
+            .recovery_secret(&file, &key_id, wallet_secret, payment_secret, request)
+            .await
+        {
+            Ok(revealed) => {
+                let mut a = app.write().await;
+                a.wallets.revealed = Some(revealed);
+                a.wallets.error = None;
+                a.mark_dirty();
+            }
+            Err(e) => fail(&app, "Couldn't show the recovery phrase", e).await,
+        },
+        WalletCommand::MarkBackedUp { file, key_id } => {
+            match reg.mark_backed_up(&file, &key_id).await {
+                Ok(()) => done(&app, "Recovery phrase backed up").await,
+                Err(e) => fail(&app, "Couldn't save the backup mark", e).await,
+            }
+        }
+        WalletCommand::Settings(settings) => {
+            let result = tokio::task::spawn_blocking(move || settings.save()).await;
+            let mut a = app.write().await;
+            a.wallets.settings = settings;
+            a.wallets.settings_error = match result {
+                Ok(Ok(())) => {
+                    tracing::info!(
+                        auto_lock_minutes = settings.auto_lock_minutes,
+                        lock_on_sleep = settings.lock_on_sleep,
+                        "wallet settings saved"
+                    );
+                    None
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!("couldn't save the wallet settings: {e:#}");
+                    Some(format!("save: {e:#}"))
+                }
+                Err(e) => Some(format!("save: {e}")),
+            };
+            a.mark_dirty();
         }
     }
 }

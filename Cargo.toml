@@ -24,6 +24,7 @@ kaspa-wallet-core = { git = "https://github.com/kaspanet/rusty-kaspa.git", rev =
 kaspa-wallet-keys = { git = "https://github.com/kaspanet/rusty-kaspa.git", rev = "01b532e" }
 kaspa-bip32 = { git = "https://github.com/kaspanet/rusty-kaspa.git", rev = "01b532e" }
 kaspa-consensus-core = { git = "https://github.com/kaspanet/rusty-kaspa.git", rev = "01b532e" }
+kaspa-txscript = { git = "https://github.com/kaspanet/rusty-kaspa.git", rev = "01b532e" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", features = ["json"] }
@@ -42,6 +43,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
 tracing-log = "0.2"
 regex = "1"
+qrcode = { version = "0.14", default-features = false }
 workflow-log = "0.18"
 workflow-core = "0.18"
 sysinfo = { version = "0.38", default-features = false, features = ["system"] }

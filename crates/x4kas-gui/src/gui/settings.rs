@@ -45,17 +45,25 @@ enum Section {
     AddressLabels,
     Index,
     Logs,
+    Wallets,
     Reset,
 }
 
 impl Section {
-    const ALL: [Self; 4] = [Self::AddressLabels, Self::Index, Self::Logs, Self::Reset];
+    const ALL: [Self; 5] = [
+        Self::AddressLabels,
+        Self::Index,
+        Self::Logs,
+        Self::Wallets,
+        Self::Reset,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Section::AddressLabels => "Address Labels",
             Section::Index => "DAG Index",
             Section::Logs => "Logs",
+            Section::Wallets => "Wallets",
             Section::Reset => "Reset",
         }
     }
@@ -154,6 +162,7 @@ impl SettingsPage {
                     Section::AddressLabels => self.address_labels(ui, app, cmd_tx),
                     Section::Index => index(ui, app, cmd_tx, &mut self.confirm_retention),
                     Section::Logs => self.logs(ui, app, cmd_tx),
+                    Section::Wallets => wallets(ui, app, cmd_tx),
                     Section::Reset => self.reset(ui, app, cmd_tx),
                 });
             });
@@ -1000,4 +1009,55 @@ fn format_text(format: LogFormat) -> &'static str {
         LogFormat::Text => "Text (default)",
         LogFormat::Json => "JSON lines",
     }
+}
+
+/// The Wallets section: when open wallets lock by themselves.
+fn wallets(ui: &mut Ui, app: &mut App, cmd_tx: &CommandSender) {
+    use x4kas_core::wallet::{AUTO_LOCK_CHOICES, WalletCommand, WalletSettings};
+    if let Some(err) = &app.wallets.settings_error {
+        ui.label(RichText::new(err).color(theme::ERROR));
+        ui.add_space(CARD_GAP);
+    }
+    card(ui, "Auto-lock", |ui| {
+        ui.label(
+            RichText::new(
+                "A locked wallet is closed: its balances, addresses and keys leave the screen \
+                 until it is opened again with its password.",
+            )
+            .weak(),
+        );
+        ui.add_space(6.0);
+        let mut settings = app.wallets.settings;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Lock open wallets:").color(theme::LABEL));
+            egui::ComboBox::from_id_salt("wallet_auto_lock")
+                .selected_text(WalletSettings::auto_lock_label(settings.auto_lock_minutes))
+                .show_ui(ui, |ui| {
+                    let mut choices = AUTO_LOCK_CHOICES.to_vec();
+                    if !choices.contains(&settings.auto_lock_minutes) {
+                        choices.push(settings.auto_lock_minutes);
+                        choices.sort_unstable();
+                    }
+                    for m in choices {
+                        ui.selectable_value(
+                            &mut settings.auto_lock_minutes,
+                            m,
+                            WalletSettings::auto_lock_label(m),
+                        );
+                    }
+                });
+            ui.label(RichText::new("without keyboard or mouse input").weak());
+        });
+        ui.checkbox(
+            &mut settings.lock_on_sleep,
+            "Lock them when the computer wakes from sleep",
+        );
+        if settings != app.wallets.settings {
+            // Shown at once; the controller saves it.
+            app.wallets.settings = settings;
+            let _ = cmd_tx.send(UiCommand::Wallet(WalletCommand::Settings(settings)));
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new(format!("Saved in {}", WalletSettings::path().display())).weak());
+    });
 }

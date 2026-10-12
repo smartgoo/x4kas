@@ -29,6 +29,8 @@ pub struct KeyView {
     pub name: Option<String>,
     /// Whether it needs a BIP39 passphrase (the payment secret) to sign.
     pub has_passphrase: bool,
+    /// Whether the user confirmed writing its recovery phrase down (`<file>.meta.toml`).
+    pub backed_up: bool,
 }
 
 /// An account's balance in sompi.
@@ -69,6 +71,9 @@ pub struct AddressRow {
     /// Sompi held in the account's UTXOs on this address.
     pub balance: u64,
     pub utxos: usize,
+    /// Whether it ever received anything (it holds UTXOs, or the wallet's history has
+    /// it as a receiver).
+    pub used: bool,
 }
 
 /// Where a UTXO stands.
@@ -163,6 +168,9 @@ pub struct AccountView {
     /// Every UTXO of the account (capped at [`MAX_UTXO_ROWS`]).
     pub utxos: Vec<UtxoRow>,
     pub utxos_truncated: bool,
+    /// Receive addresses in a row, at the end of the chain, never used: past
+    /// [`super::GAP_LIMIT`], a restore elsewhere misses funds sent to the last ones.
+    pub receive_gap: u32,
 }
 
 impl AccountView {
@@ -333,6 +341,57 @@ pub struct SendPreview {
     /// The account's UTXOs the send spends, in the order the generator took them: the
     /// send signs these and no others.
     pub inputs: Vec<Outpoint>,
+    /// What deserves a second look before signing.
+    pub warnings: Vec<SendWarning>,
+}
+
+/// A send's share of the account's spendable balance from which it is called large.
+pub const LARGE_SHARE_PERCENT: u64 = 50;
+/// Fees from this share of the amount sent on are called high (in tenths of a percent).
+pub const HIGH_FEE_PERMILLE: u64 = 50;
+
+/// Something about a send to check before signing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendWarning {
+    /// The destination is an address of this wallet (`account` names the account, and
+    /// `same_account` says it is the one sending).
+    OwnAddress {
+        address: String,
+        account: String,
+        same_account: bool,
+    },
+    /// The wallet never sent to this address before.
+    NewAddress { address: String },
+    /// The send (with its fees) takes this share of the account's spendable balance.
+    LargeShare { percent: u64 },
+    /// The fees are this many tenths of a percent of the amount.
+    HighFee { permille: u64 },
+}
+
+impl SendWarning {
+    pub fn text(&self) -> String {
+        match self {
+            SendWarning::OwnAddress {
+                account,
+                same_account: true,
+                ..
+            } => format!("The destination is an address of this account ({account}): the funds stay in it"),
+            SendWarning::OwnAddress { account, .. } => {
+                format!("The destination is an address of this wallet ({account})")
+            }
+            SendWarning::NewAddress { .. } => {
+                "This wallet never sent to this address: compare it with where you got it, group by group".into()
+            }
+            SendWarning::LargeShare { percent } => {
+                format!("This send takes {percent}% of the account's spendable balance")
+            }
+            SendWarning::HighFee { permille } => format!(
+                "The fees are {}.{}% of the amount sent",
+                permille / 10,
+                permille % 10
+            ),
+        }
+    }
 }
 
 impl SendPreview {
@@ -411,6 +470,46 @@ pub struct WalletsState {
     pub notice_seq: u64,
     /// Why the wallets folder couldn't be used, if so.
     pub storage_error: Option<String>,
+    /// A key's recovery secret asked for to back it up: shown, then cleared.
+    pub revealed: Option<RevealedSecret>,
+    /// When open wallets lock by themselves (`~/.x4kas/wallet.toml`).
+    pub settings: super::WalletSettings,
+    /// Why the settings couldn't be loaded or saved, if so.
+    pub settings_error: Option<String>,
+}
+
+/// A key's recovery secret, decrypted for the user to write down. Its `Drop` zeroizes it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RevealedSecret {
+    pub request: u64,
+    pub key_id: String,
+    /// What it is: "mnemonic", "BIP39 seed", "extended private key" or "private key".
+    pub kind: &'static str,
+    /// The words (or the key) to write down.
+    pub text: String,
+}
+
+impl RevealedSecret {
+    /// A mnemonic, whose words can be asked back.
+    pub fn is_mnemonic(&self) -> bool {
+        self.kind == "mnemonic"
+    }
+}
+
+impl std::fmt::Debug for RevealedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RevealedSecret")
+            .field("request", &self.request)
+            .field("kind", &self.kind)
+            .field("text", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for RevealedSecret {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.text);
+    }
 }
 
 /// A fresh mnemonic for the create wizard. Its `Drop` zeroizes the phrase.
@@ -466,6 +565,14 @@ impl WalletsState {
         }
     }
 
+    /// The keys of an open wallet not yet backed up.
+    pub fn not_backed_up(&self, file: &str) -> Vec<&KeyView> {
+        self.open
+            .get(file)
+            .map(|w| w.keys.iter().filter(|k| !k.backed_up).collect())
+            .unwrap_or_default()
+    }
+
     /// Forget everything about a closed wallet.
     pub fn forget(&mut self, file: &str) {
         self.open.remove(file);
@@ -511,6 +618,31 @@ mod tests {
             phrase: "abandon ability able".into(),
         };
         assert!(!format!("{m:?}").contains("abandon"));
+    }
+
+    #[test]
+    fn revealed_secret_is_redacted() {
+        let r = RevealedSecret {
+            request: 1,
+            key_id: "k".into(),
+            kind: "mnemonic",
+            text: "abandon ability able".into(),
+        };
+        assert!(!format!("{r:?}").contains("abandon"));
+        assert!(r.is_mnemonic());
+    }
+
+    #[test]
+    fn warning_texts() {
+        assert_eq!(
+            SendWarning::HighFee { permille: 125 }.text(),
+            "The fees are 12.5% of the amount sent"
+        );
+        assert!(
+            SendWarning::LargeShare { percent: 80 }
+                .text()
+                .contains("80%")
+        );
     }
 
     #[test]

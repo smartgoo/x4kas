@@ -24,7 +24,7 @@ use kaspa_wallet_core::prelude::{
     Secret, TransactionRecord, Wallet, WalletCreateArgs,
 };
 use kaspa_wallet_core::rpc::{DynRpcApi, Rpc};
-use kaspa_wallet_core::storage::keydata::PrvKeyDataVariantKind;
+use kaspa_wallet_core::storage::keydata::{PrvKeyDataVariant, PrvKeyDataVariantKind};
 use kaspa_wallet_core::storage::transaction::TransactionData;
 use kaspa_wallet_core::storage::{Binding, TransactionKind};
 use kaspa_wallet_core::tx::{
@@ -41,6 +41,8 @@ use tokio::task::JoinHandle;
 use workflow_core::channel::MultiplexerChannel;
 
 use super::coins::CoinFile;
+use super::meta::WalletMeta;
+use super::receive::unused_tail;
 use super::state::*;
 use crate::app::App;
 use crate::controller::RemoteTarget;
@@ -165,6 +167,8 @@ pub struct CreateWallet {
     pub passphrase: Option<Secret>,
     /// How many HD accounts to create (indices `0..accounts`, from a discovery).
     pub accounts: u32,
+    /// Whether the user confirmed writing the words down (or typed them in).
+    pub backed_up: bool,
 }
 
 impl std::fmt::Debug for CreateWallet {
@@ -172,6 +176,7 @@ impl std::fmt::Debug for CreateWallet {
         f.debug_struct("CreateWallet")
             .field("title", &self.title)
             .field("accounts", &self.accounts)
+            .field("backed_up", &self.backed_up)
             .finish_non_exhaustive()
     }
 }
@@ -185,6 +190,69 @@ struct Handle {
     network: NetworkId,
     /// Whether `Wallet::start` ran (its `stop` waits for a task that must be running).
     started: std::sync::atomic::AtomicBool,
+    /// What each account's history says (by account id), read incrementally.
+    facts: tokio::sync::Mutex<HashMap<String, HistoryFacts>>,
+}
+
+/// What an account's transaction records say about addresses: the account's own that
+/// received something, and those it paid.
+#[derive(Debug, Clone, Default)]
+struct HistoryFacts {
+    /// The records read so far.
+    seen: HashSet<kaspa_consensus_core::tx::TransactionId>,
+    received_on: HashSet<String>,
+    sent_to: HashSet<String>,
+}
+
+impl HistoryFacts {
+    fn absorb(&mut self, record: &TransactionRecord, prefix: Prefix) {
+        let (entries, transaction) = match record.transaction_data() {
+            TransactionData::Reorg { .. } => return,
+            TransactionData::Incoming { utxo_entries, .. }
+            | TransactionData::External { utxo_entries, .. }
+            | TransactionData::Stasis { utxo_entries, .. }
+            | TransactionData::Change { utxo_entries, .. } => (utxo_entries, None),
+            TransactionData::Outgoing {
+                utxo_entries,
+                transaction,
+                ..
+            }
+            | TransactionData::Batch {
+                utxo_entries,
+                transaction,
+                ..
+            }
+            | TransactionData::TransferOutgoing {
+                utxo_entries,
+                transaction,
+                ..
+            }
+            | TransactionData::TransferIncoming {
+                utxo_entries,
+                transaction,
+                ..
+            } => (utxo_entries, Some(transaction)),
+        };
+        for u in entries {
+            if let Some(a) = &u.address {
+                self.received_on.insert(a.to_string());
+            }
+        }
+        if let Some(tx) = transaction
+            && matches!(
+                record.kind(),
+                TransactionKind::Outgoing | TransactionKind::TransferOutgoing
+            )
+        {
+            for o in &tx.outputs {
+                if let Ok(a) =
+                    kaspa_txscript::extract_script_pub_key_address(&o.script_public_key, prefix)
+                {
+                    self.sent_to.insert(a.to_string());
+                }
+            }
+        }
+    }
 }
 
 impl Handle {
@@ -472,6 +540,9 @@ impl WalletRegistry {
             .create_prv_key_data(&args.wallet_secret, key)
             .await
             .map_err(err)?;
+        if args.backed_up {
+            self.mark_backed_up(&file, &key_id.to_string()).await?;
+        }
         {
             let guard = wallet.guard();
             let guard = guard.lock().await;
@@ -551,6 +622,7 @@ impl WalletRegistry {
             events: StdMutex::new(None),
             network,
             started: Default::default(),
+            facts: Default::default(),
         });
         // Listen before anything starts, so no event is missed.
         let events = wallet.multiplexer().channel();
@@ -732,7 +804,7 @@ impl WalletRegistry {
         Ok(())
     }
 
-    /// Move a closed wallet's file (and its coin file) into `trash/` beside it.
+    /// Move a closed wallet's file (and its coin and meta files) into `trash/` beside it.
     pub async fn delete(&self, file: &str) -> Result<()> {
         if self.is_open(file) {
             bail!("close the wallet first");
@@ -741,7 +813,11 @@ impl WalletRegistry {
         let trash = self.folder.join("trash");
         std::fs::create_dir_all(&trash)?;
         let stamp = crate::format::now_ms();
-        for name in [format!("{file}.wallet"), format!("{file}.coins.toml")] {
+        for name in [
+            format!("{file}.wallet"),
+            format!("{file}.coins.toml"),
+            format!("{file}.meta.toml"),
+        ] {
             let from = self.folder.join(&name);
             if from.exists() {
                 std::fs::rename(&from, trash.join(format!("{name}.{stamp}")))?;
@@ -750,6 +826,75 @@ impl WalletRegistry {
         let _ = std::fs::remove_file(self.folder.join(format!("{file}.wallet.lock")));
         tracing::info!(file, "wallet moved to the trash");
         self.refresh_files().await;
+        Ok(())
+    }
+
+    // ---- backups ----
+
+    /// A key's recovery secret (its words, for a mnemonic), decrypted with the wallet's
+    /// password and, when the key has one, its BIP39 passphrase.
+    pub async fn recovery_secret(
+        &self,
+        file: &str,
+        key_id: &str,
+        wallet_secret: Secret,
+        payment_secret: Option<Secret>,
+        request: u64,
+    ) -> Result<RevealedSecret> {
+        let handle = self.handle(file)?;
+        let wallet = handle.wallet.clone();
+        let keys = wallet
+            .clone()
+            .as_api()
+            .prv_key_data_enumerate()
+            .await
+            .map_err(err)?;
+        let info = keys
+            .iter()
+            .find(|k| k.id.to_string() == key_id)
+            .ok_or_else(|| anyhow!("no such key in this wallet"))?;
+        if info.is_encrypted && payment_secret.is_none() {
+            bail!("this key needs its BIP39 passphrase");
+        }
+        let data = wallet
+            .store()
+            .as_prv_key_data_store()
+            .map_err(err)?
+            .load_key_data(&wallet_secret, &info.id)
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .ok_or_else(|| anyhow!("the key's data is missing from the wallet file"))?;
+        let payment = payment_secret.filter(|_| info.is_encrypted);
+        let variant = data
+            .as_variant(payment.as_ref())
+            .map_err(|e| anyhow!("{e}"))?;
+        let (kind, text) = match &*variant {
+            PrvKeyDataVariant::Mnemonic(t) => ("mnemonic", t.clone()),
+            PrvKeyDataVariant::Bip39Seed(t) => ("BIP39 seed", t.clone()),
+            PrvKeyDataVariant::ExtendedPrivateKey(t) => ("extended private key", t.clone()),
+            PrvKeyDataVariant::SecretKey(t) => ("private key", t.clone()),
+        };
+        tracing::info!(file, "recovery secret shown");
+        Ok(RevealedSecret {
+            request,
+            key_id: key_id.to_string(),
+            kind,
+            text,
+        })
+    }
+
+    /// Record that a key's recovery secret was written down.
+    pub async fn mark_backed_up(&self, file: &str, key_id: &str) -> Result<()> {
+        let path = WalletMeta::path(&self.folder, file);
+        let key = key_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            WalletMeta::update_file(&path, |m| {
+                m.backed_up.insert(key, crate::format::now_ms());
+            })
+        })
+        .await??;
+        tracing::info!(file, "key marked backed up");
+        self.refresh(file).await;
         Ok(())
     }
 
@@ -786,6 +931,8 @@ impl WalletRegistry {
             .create_prv_key_data(&wallet_secret, args)
             .await
             .map_err(err)?;
+        // The user typed the words in: they have them.
+        self.mark_backed_up(file, &key_id.to_string()).await?;
         let guard = wallet.guard();
         let guard = guard.lock().await;
         let mut ids = Vec::new();
@@ -1298,6 +1445,7 @@ impl WalletRegistry {
             utxos: summary.aggregated_utxos,
             selected_total: (!matches!(draft.coins, CoinControl::Auto)).then_some(total),
             inputs: run.inputs.clone(),
+            warnings: Vec::new(),
         }
     }
 
@@ -1311,7 +1459,11 @@ impl WalletRegistry {
         let destination = Self::destination(handle.network, &draft.target, max)?;
         let built = self.generator(&handle, file, &acc, draft, destination, None)?;
         let run = Self::run_to_end(&built).await?;
-        Ok(Self::preview(draft, max, built.total, &run))
+        let mut preview = Self::preview(draft, max, built.total, &run);
+        preview.warnings = self
+            .send_warnings(file, &handle, &acc, draft, &preview)
+            .await;
+        Ok(preview)
     }
 
     /// The lock that makes an account's sends one at a time, so two never pick the same
@@ -1458,6 +1610,122 @@ impl WalletRegistry {
         Ok((rows, range.total))
     }
 
+    /// What an account's history says, reading only the records new since last time.
+    async fn history_facts(&self, handle: &Handle, acc: &Arc<dyn Account>) -> HistoryFacts {
+        let mut cache = handle.facts.lock().await;
+        let facts = cache.entry(acc.id().to_string()).or_default();
+        let Ok(store) = handle.wallet.store().as_transaction_record_store() else {
+            return facts.clone();
+        };
+        let binding = Binding::Account(*acc.id());
+        let ids: Vec<_> = match store.transaction_id_iter(&binding, &handle.network).await {
+            Ok(stream) => match stream.try_collect().await {
+                Ok(ids) => ids,
+                Err(e) => {
+                    tracing::debug!("wallet history ids: {e}");
+                    return facts.clone();
+                }
+            },
+            Err(e) => {
+                tracing::debug!("wallet history ids: {e}");
+                return facts.clone();
+            }
+        };
+        let prefix = Prefix::from(handle.network);
+        for id in ids {
+            if facts.seen.contains(&*id) {
+                continue;
+            }
+            match store.load_single(&binding, &handle.network, &id).await {
+                Ok(record) => {
+                    facts.absorb(&record, prefix);
+                    facts.seen.insert(*id);
+                }
+                Err(e) => tracing::debug!("wallet history record: {e}"),
+            }
+        }
+        facts.clone()
+    }
+
+    /// What deserves a second look in a send: where it goes and how much it takes.
+    async fn send_warnings(
+        &self,
+        file: &str,
+        handle: &Handle,
+        acc: &Arc<dyn Account>,
+        draft: &SendDraft,
+        preview: &SendPreview,
+    ) -> Vec<SendWarning> {
+        let mut warnings = Vec::new();
+        let destinations: Vec<String> = match &draft.target {
+            SendTarget::Outputs(o) => o.iter().map(|(a, _)| a.clone()).collect(),
+            SendTarget::Max(a) => vec![a.clone()],
+            SendTarget::Consolidate => Vec::new(),
+        };
+        let account_id = acc.id().to_string();
+        // The wallet's own addresses, by the account that has them.
+        let own: HashMap<String, (String, String)> = {
+            let app = self.app.read().await;
+            app.wallets
+                .open
+                .get(file)
+                .map(|w| {
+                    w.accounts
+                        .iter()
+                        .flat_map(|a| {
+                            a.addresses
+                                .iter()
+                                .map(move |r| (r.address.clone(), (a.id.clone(), a.display_name())))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut sent_to: HashSet<String> = HashSet::new();
+        if !destinations.is_empty() {
+            for a in handle.wallet.active_accounts().collect() {
+                sent_to.extend(self.history_facts(handle, &a).await.sent_to);
+            }
+        }
+        let mut seen = HashSet::new();
+        for d in destinations {
+            let Ok(address) = Address::try_from(d.trim()) else {
+                continue;
+            };
+            let address = address.to_string();
+            if !seen.insert(address.clone()) {
+                continue;
+            }
+            match own.get(&address) {
+                Some((id, name)) => warnings.push(SendWarning::OwnAddress {
+                    address,
+                    account: name.clone(),
+                    same_account: *id == account_id,
+                }),
+                None if !sent_to.contains(&address) => {
+                    warnings.push(SendWarning::NewAddress { address })
+                }
+                None => {}
+            }
+        }
+        let spendable = acc.balance().map(|b| b.mature).unwrap_or(0);
+        let spend = preview.amount + preview.fees;
+        if !matches!(draft.target, SendTarget::Consolidate)
+            && spendable > 0
+            && spend * 100 >= spendable * LARGE_SHARE_PERCENT
+        {
+            warnings.push(SendWarning::LargeShare {
+                percent: (spend * 100 / spendable).min(100),
+            });
+        }
+        if preview.amount > 0 && preview.fees * 1000 >= preview.amount * HIGH_FEE_PERMILLE {
+            warnings.push(SendWarning::HighFee {
+                permille: preview.fees * 1000 / preview.amount,
+            });
+        }
+        warnings
+    }
+
     // ---- the views ----
 
     async fn set_busy(&self, file: &str, what: Option<&str>) {
@@ -1512,6 +1780,10 @@ impl WalletRegistry {
     async fn snapshot(&self, file: &str, handle: &Handle) -> Result<OpenWalletView> {
         let wallet = &handle.wallet;
         let title = wallet.descriptor().and_then(|d| d.title);
+        let meta = WalletMeta::load(&WalletMeta::path(&self.folder, file)).unwrap_or_else(|e| {
+            tracing::warn!(file, "wallet meta: {e:#}");
+            WalletMeta::default()
+        });
         let keys = match wallet.clone().as_api().prv_key_data_enumerate().await {
             Ok(keys) => keys
                 .iter()
@@ -1519,6 +1791,7 @@ impl WalletRegistry {
                     id: k.id.to_string(),
                     name: k.name.clone(),
                     has_passphrase: k.is_encrypted,
+                    backed_up: meta.is_backed_up(&k.id.to_string()),
                 })
                 .collect(),
             Err(e) => {
@@ -1621,12 +1894,19 @@ impl WalletRegistry {
                 e.0 += r.amount;
                 e.1 += 1;
             }
+            let facts = self.history_facts(handle, &acc).await;
             for a in &mut view.addresses {
                 if let Some((b, n)) = per_address.get(a.address.as_str()) {
                     a.balance = *b;
                     a.utxos = *n;
                 }
+                a.used = a.utxos > 0 || facts.received_on.contains(&a.address);
             }
+            let receive = view.addresses.iter().filter(|a| a.chain == Chain::Receive);
+            view.receive_gap = unused_tail(
+                receive.clone().map(|a| a.index).max(),
+                receive.filter(|a| a.used).map(|a| a.index).max(),
+            );
             if complete && !frozen.is_empty() {
                 let unspent: BTreeSet<Outpoint> = rows.iter().map(|r| r.outpoint.clone()).collect();
                 if coin_file.retain_unspent(&id, &unspent) {
@@ -1852,6 +2132,7 @@ fn account_view(acc: &Arc<dyn Account>) -> AccountView {
                         address: a.to_string(),
                         balance: 0,
                         utxos: 0,
+                        used: false,
                     });
                 }
             }
@@ -1898,6 +2179,7 @@ fn account_view(acc: &Arc<dyn Account>) -> AccountView {
         addresses,
         utxos: Vec::new(),
         utxos_truncated: false,
+        receive_gap: 0,
     }
 }
 
@@ -2021,6 +2303,7 @@ mod tests {
             mnemonic: Secret::from("abandon"),
             passphrase: None,
             accounts: 1,
+            backed_up: true,
         };
         let s = format!("{c:?}");
         assert!(!s.contains("hunter2") && !s.contains("abandon"));
@@ -2077,6 +2360,7 @@ mod tests {
                 mnemonic: Secret::from(PHRASE.to_uppercase()),
                 passphrase: None,
                 accounts: 2,
+                backed_up: false,
             })
             .await
             .unwrap();
@@ -2102,6 +2386,27 @@ mod tests {
             Some(reference_address(1, 0, 0).as_str())
         );
         assert!(!a0.xpub.is_empty());
+        // Nothing received yet: the one receive address is unused.
+        assert_eq!(a0.receive_gap, 1);
+        assert!(!a0.addresses[0].used);
+
+        // Not backed up until confirmed; the words come back with the password only.
+        assert!(!view.keys[0].backed_up);
+        let key = view.keys[0].id.clone();
+        assert!(
+            reg.recovery_secret(&file, &key, Secret::from("wrong"), None, 1)
+                .await
+                .is_err()
+        );
+        let revealed = reg
+            .recovery_secret(&file, &key, Secret::from("pw"), None, 1)
+            .await
+            .unwrap();
+        assert!(revealed.is_mnemonic());
+        assert_eq!(revealed.text, PHRASE);
+        reg.mark_backed_up(&file, &key).await.unwrap();
+        let view = app.read().await.wallets.open.get(&file).cloned().unwrap();
+        assert!(view.keys[0].backed_up);
 
         // The next receive address is index 1 of the receive chain.
         let id0 = reg.account_by_index(&file, 0).unwrap();

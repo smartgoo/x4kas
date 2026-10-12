@@ -39,6 +39,9 @@ pub const ACCENT_BRIGHT: Color32 = Color32::from_rgb(0x49, 0xea, 0xcb);
 pub const ACCENT_DIM: Color32 = Color32::from_rgb(0x1d, 0x4a, 0x43);
 pub const OK: Color32 = Color32::from_rgb(0x5f, 0xd3, 0x8d);
 pub const WARN: Color32 = Color32::from_rgb(0xf0, 0xb5, 0x4a);
+/// A QR code's modules and background: black on white, which every reader takes.
+pub const QR_DARK: Color32 = Color32::BLACK;
+pub const QR_LIGHT: Color32 = Color32::WHITE;
 pub const ERROR: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
 
 // ── DAG visualizer ──

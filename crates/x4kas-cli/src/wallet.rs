@@ -16,8 +16,9 @@ use x4kas_core::app::App;
 use x4kas_core::controller::RemoteTarget;
 use x4kas_core::format::{format_sompi_exact, parse_kas_to_sompi};
 use x4kas_core::wallet::{
-    AccountView, Chain, CoinControl, CreateWallet, OpenWalletView, Outpoint, Secret, SendDraft,
-    SendTarget, WalletRegistry, generate_mnemonic, validate_mnemonic,
+    AccountView, Chain, CoinControl, CreateWallet, GAP_LIMIT, OpenWalletView, Outpoint, PaymentUri,
+    QrMatrix, Secret, SendDraft, SendTarget, WalletRegistry, address_groups, generate_mnemonic,
+    validate_mnemonic,
 };
 
 #[derive(Subcommand, Debug, Clone)]
@@ -54,6 +55,29 @@ pub enum WalletCommand {
     Passwd { wallet: String },
     /// Move a wallet file to the wallets folder's trash
     Rm { wallet: String },
+    /// Show a key's recovery phrase on the terminal, ask three words back and mark the
+    /// key backed up
+    Backup {
+        #[arg(long)]
+        wallet: Option<String>,
+        /// The key (its id, or its position from 1); the first not backed up by default
+        #[arg(long)]
+        key: Option<String>,
+    },
+    /// An account's receive address, or a payment link with an amount, and its QR code
+    Receive {
+        #[command(flatten)]
+        target: Target,
+        /// Ask for this amount in KAS (makes a `kaspa:…?amount=` payment link)
+        #[arg(long)]
+        amount: Option<String>,
+        /// A message in the payment link
+        #[arg(long)]
+        message: Option<String>,
+        /// Print the QR code too
+        #[arg(long)]
+        qr: bool,
+    },
     /// Balances of every account
     Balance {
         #[arg(long)]
@@ -241,10 +265,11 @@ pub struct FeeArgs {
 pub struct SendArgs {
     #[command(flatten)]
     pub target: Target,
-    /// The destination address
+    /// The destination address, or a `kaspa:` payment link (which may carry the amount)
     pub address: String,
-    /// The amount in KAS, or `max` for everything the inputs hold minus the fees
-    pub amount: String,
+    /// The amount in KAS, or `max` for everything the inputs hold minus the fees; may be
+    /// left out when the payment link has one
+    pub amount: Option<String>,
     /// More outputs: `--to <address> <amount>` (repeatable)
     #[arg(long = "to", num_args = 2, value_names = ["ADDRESS", "AMOUNT"])]
     pub more: Vec<String>,
@@ -323,15 +348,23 @@ fn passphrase(wanted: bool) -> Result<Option<Secret>> {
 /// and ask three of its words back, so the wallet isn't created before it is written
 /// down.
 fn show_new_mnemonic(phrase: &str) -> Result<()> {
-    use std::io::{IsTerminal, Write};
+    use std::io::IsTerminal;
     if !std::io::stderr().is_terminal() || !std::io::stdin().is_terminal() {
         bail!(
             "a new mnemonic is only shown on a terminal; run this in one, or use --import with a mnemonic made elsewhere"
         );
     }
-    let words: Vec<&str> = phrase.split_whitespace().collect();
     eprintln!("Write these words down and keep them offline. They are shown once,");
     eprintln!("and anyone who has them controls the funds:\n");
+    let checked = ask_words_back(phrase);
+    clear_terminal();
+    checked.map_err(|e| anyhow!("{e}; nothing was created"))
+}
+
+/// Print a mnemonic's words numbered, on stderr, then ask three of them back.
+fn ask_words_back(phrase: &str) -> Result<()> {
+    use std::io::Write;
+    let words: Vec<&str> = phrase.split_whitespace().collect();
     for (i, row) in words.chunks(6).enumerate() {
         let line: Vec<String> = row
             .iter()
@@ -347,7 +380,7 @@ fn show_new_mnemonic(phrase: &str) -> Result<()> {
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
         if line.trim().to_lowercase() != words[position] {
-            bail!("word #{} doesn't match; nothing was created", position + 1);
+            bail!("word #{} doesn't match", position + 1);
         }
     }
     Ok(())
@@ -369,6 +402,11 @@ fn check_positions(words: usize) -> Vec<usize> {
     }
     picked.sort_unstable();
     picked
+}
+
+/// Clear the words off a terminal (the screen and its scrollback).
+fn clear_terminal() {
+    eprint!("\x1b[2J\x1b[3J\x1b[H");
 }
 
 fn confirm(question: &str) -> Result<bool> {
@@ -416,6 +454,12 @@ impl Session {
         )?;
         probe.connect_once(Duration::from_secs(20)).await?;
         let _ = probe.disconnect().await;
+        if self.url.is_none() {
+            eprintln!(
+                "note: through the public resolver, a node someone else runs sees the wallet's \
+                 addresses; use --url with your own node for privacy"
+            );
+        }
         self.reg
             .set_target(Some(RemoteTarget {
                 url: self.url.clone(),
@@ -564,6 +608,8 @@ async fn run_in(s: &Session, cmd: WalletCommand) -> Result<()> {
                     mnemonic: Secret::from(mnemonic),
                     passphrase,
                     accounts,
+                    // Asked back, or typed in.
+                    backed_up: true,
                 })
                 .await?;
             let view = s.view(&file).await?;
@@ -608,9 +654,86 @@ async fn run_in(s: &Session, cmd: WalletCommand) -> Result<()> {
             eprintln!("moved to {}", s.reg.folder().join("trash").display());
             Ok(())
         }
+        WalletCommand::Backup { wallet, key } => {
+            use std::io::IsTerminal;
+            if !std::io::stderr().is_terminal() || !std::io::stdin().is_terminal() {
+                bail!("a recovery phrase is only shown on a terminal");
+            }
+            let (file, secret) = s.open(wallet.as_deref(), false).await?;
+            let view = s.view(&file).await?;
+            let k = match key.as_deref() {
+                None => view
+                    .keys
+                    .iter()
+                    .find(|k| !k.backed_up)
+                    .or(view.keys.first()),
+                Some(k) => view
+                    .keys
+                    .iter()
+                    .enumerate()
+                    .find(|(i, kv)| kv.id == k || (i + 1).to_string() == k)
+                    .map(|(_, kv)| kv),
+            }
+            .ok_or_else(|| anyhow!("no such key (see `x4kas-cli wallet account list`)"))?
+            .clone();
+            let pass = passphrase(k.has_passphrase)?;
+            let revealed = s.reg.recovery_secret(&file, &k.id, secret, pass, 0).await?;
+            eprintln!("Write this down, in order, and keep it offline. Anyone who has it");
+            eprintln!("controls the funds.\n");
+            if k.has_passphrase {
+                eprintln!("The BIP39 passphrase is needed too: back it up apart.\n");
+            }
+            let checked = if revealed.is_mnemonic() {
+                ask_words_back(&revealed.text)
+            } else {
+                eprintln!(
+                    "This key is a {}, not a mnemonic:\n\n  {}\n",
+                    revealed.kind, revealed.text
+                );
+                confirm("Written down?").and_then(|ok| {
+                    if ok {
+                        Ok(())
+                    } else {
+                        bail!("not marked as backed up")
+                    }
+                })
+            };
+            clear_terminal();
+            checked?;
+            s.reg.mark_backed_up(&file, &k.id).await?;
+            eprintln!("the key is marked as backed up");
+            Ok(())
+        }
+        WalletCommand::Receive {
+            target,
+            amount,
+            message,
+            qr,
+        } => {
+            let (file, _) = s.open(target.wallet.as_deref(), false).await?;
+            let acc = s.account(&file, target.account.as_deref()).await?;
+            let address = acc
+                .receive_address
+                .clone()
+                .ok_or_else(|| anyhow!("this account has no receive address"))?;
+            let uri = PaymentUri {
+                address,
+                amount: amount.as_deref().map(parse_amount).transpose()?,
+                label: None,
+                message,
+            }
+            .to_uri();
+            println!("{uri}");
+            if qr {
+                print!("{}", QrMatrix::encode(&uri)?.to_terminal());
+            }
+            gap_note(&acc);
+            Ok(())
+        }
         WalletCommand::Balance { wallet, format } => {
             let (file, _) = s.open(wallet.as_deref(), true).await?;
             let view = s.view(&file).await?;
+            backup_note(&view);
             if format == Format::Json {
                 let rows: Vec<_> = view
                     .accounts
@@ -714,7 +837,7 @@ async fn account(s: &Session, cmd: AccountCommand) -> Result<()> {
             let view = s.view(&file).await?;
             for (i, k) in view.keys.iter().enumerate() {
                 println!(
-                    "key {} | {} | {}{}",
+                    "key {} | {} | {}{}{}",
                     i + 1,
                     k.name.as_deref().unwrap_or("—"),
                     k.id,
@@ -722,6 +845,11 @@ async fn account(s: &Session, cmd: AccountCommand) -> Result<()> {
                         " | passphrase"
                     } else {
                         ""
+                    },
+                    if k.backed_up {
+                        " | backed up"
+                    } else {
+                        " | NOT backed up"
                     }
                 );
                 for a in view
@@ -871,6 +999,9 @@ async fn address(s: &Session, cmd: AddressCommand) -> Result<()> {
                 Chain::Receive
             };
             println!("{}", s.reg.new_address(&file, &acc.id, chain).await?);
+            if chain == Chain::Receive {
+                gap_note(&s.account(&file, Some(&acc.id)).await?);
+            }
             Ok(())
         }
         AddressCommand::Rescan {
@@ -966,13 +1097,28 @@ async fn send(s: &Session, args: SendArgs) -> Result<()> {
     if acc.watch_only {
         bail!("a watch-only account can't send");
     }
-    let target = if args.amount.eq_ignore_ascii_case("max") {
+    let link = PaymentUri::parse(&args.address)?;
+    if let Some(m) = &link.message {
+        eprintln!("payment link message: {m}");
+    }
+    let amount = match (&args.amount, link.amount) {
+        (Some(a), Some(l)) if !a.eq_ignore_ascii_case("max") && parse_amount(a)? != l => {
+            bail!(
+                "the amount differs from the payment link's ({} KAS)",
+                kas(l)
+            )
+        }
+        (Some(a), _) => a.clone(),
+        (None, Some(l)) => kas(l),
+        (None, None) => bail!("an amount is needed (or a payment link with one)"),
+    };
+    let target = if amount.eq_ignore_ascii_case("max") {
         if !args.more.is_empty() {
             bail!("`max` sends to one address only");
         }
-        SendTarget::Max(args.address.clone())
+        SendTarget::Max(link.address.clone())
     } else {
-        let mut outputs = vec![(args.address.clone(), parse_amount(&args.amount)?)];
+        let mut outputs = vec![(link.address.clone(), parse_amount(&amount)?)];
         for pair in args.more.chunks(2) {
             outputs.push((pair[0].clone(), parse_amount(&pair[1])?));
         }
@@ -1033,6 +1179,14 @@ async fn execute(
             eprintln!("to        the account's change address (consolidate)")
         }
     }
+    let destinations: Vec<&String> = match &draft.target {
+        SendTarget::Outputs(o) => o.iter().map(|(a, _)| a).collect(),
+        SendTarget::Max(a) => vec![a],
+        SendTarget::Consolidate => Vec::new(),
+    };
+    for d in destinations {
+        eprintln!("check     {}", address_groups(d, 4).join(" "));
+    }
     eprintln!("fees      {} KAS", kas(preview.fees));
     eprintln!(
         "inputs    {} UTXOs in {} transaction{}",
@@ -1044,6 +1198,9 @@ async fn execute(
             "s (compounding first)"
         }
     );
+    for w in &preview.warnings {
+        eprintln!("warning   {}", w.text());
+    }
     if !yes && !confirm("Send?")? {
         bail!("cancelled");
     }
@@ -1065,4 +1222,27 @@ async fn execute(
         kas(fees)
     );
     Ok(())
+}
+
+/// A note on stderr for keys whose recovery phrase isn't backed up.
+fn backup_note(view: &OpenWalletView) {
+    for (i, k) in view.keys.iter().enumerate().filter(|(_, k)| !k.backed_up) {
+        eprintln!(
+            "note: key {} ({})'s recovery phrase isn't backed up: run `x4kas-cli wallet backup --key {}`",
+            i + 1,
+            k.name.as_deref().unwrap_or("unnamed"),
+            i + 1
+        );
+    }
+}
+
+/// A note on stderr when the account's unused receive addresses pass the gap limit.
+fn gap_note(acc: &AccountView) {
+    if acc.receive_gap > GAP_LIMIT {
+        eprintln!(
+            "note: the last {} receive addresses were never used; wallets that stop scanning \
+             after {GAP_LIMIT} empty addresses won't find funds sent past them",
+            acc.receive_gap
+        );
+    }
 }

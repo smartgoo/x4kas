@@ -113,6 +113,8 @@ x4kas-cli --url ws://127.0.0.1:17110 wallet balance
 x4kas-cli wallet address list --chain receive
 x4kas-cli --url ws://127.0.0.1:17110 wallet utxo list
 x4kas-cli --url ws://127.0.0.1:17110 wallet send kaspa:qq... 12.5 --utxo <txid>:0
+x4kas-cli wallet receive --amount 5 --qr      # a payment link and its QR code
+x4kas-cli wallet backup                       # show the recovery phrase, confirm it
 
 # Logs
 x4kas-cli logs settings --level debug
@@ -124,6 +126,12 @@ Index-reading commands (`address`, `query run`) need the index to be free: they 
 ## Wallets
 
 Wallets are rusty-kaspa wallet SDK files (the format kaspa-ng and kaspa-cli use), encrypted with their password, under `~/.x4kas/wallets/`. To use a kaspa-ng or kaspa-cli wallet, import a copy of its file from `~/.kaspa/`. Several wallets can be open at once. Each follows the node x4kas is connected to (a URL or the public resolver), which needs a UTXO index (`--utxoindex`), on a connection of its own. Accounts are BIP44 (`m/44'/111111'/<account>'`, hardened to the account, then `/<chain>/<index>`), so their extended public key can be imported elsewhere as a watch-only account. Frozen UTXOs are kept beside the wallet file (`<wallet>.coins.toml`) and only x4kas respects them. A reset never deletes the wallets.
+
+- **Backups:** a key counts as backed up once three of its words were asked back. Until then the wallet reminds you; its recovery phrase can be shown again with the password (right-click the key, or `x4kas-cli wallet backup`).
+- **Auto-lock:** open wallets close after 15 minutes without input and when the computer wakes from sleep (Settings › Wallets).
+- **Before sending:** the confirmation shows each destination in groups of four characters and warns about an address of your own wallet, one never paid before, a send taking half the balance or more, and fees of 5% of the amount or more.
+- **Receiving:** the receive card makes a `kaspa:` payment link with an amount and its QR code, and warns once more than 20 unused receive addresses in a row would hide funds from other wallets restoring the words. A payment link pasted into Send fills the address and the amount.
+- **Privacy:** through the public resolver, a node someone else runs sees every address of your open wallets. Use your own node with `--utxoindex`.
 
 ## Logs
 

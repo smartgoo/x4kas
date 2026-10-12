@@ -238,7 +238,10 @@ mod tests {
             (target.wallet.as_deref(), target.account.as_deref()),
             (Some("w"), Some("1"))
         );
-        assert_eq!((address.as_str(), amount.as_str()), ("kaspa:qq", "1.5"));
+        assert_eq!(
+            (address.as_str(), amount.as_deref()),
+            ("kaspa:qq", Some("1.5"))
+        );
         assert_eq!(more, ["kaspa:qr", "2"]);
         assert_eq!(utxos, ["ab:0"]);
         assert!(prefer && yes && fees.priority);
@@ -257,6 +260,10 @@ mod tests {
         );
         assert!(parse(&["wallet", "create", "t", "--words", "18"]).is_err());
         assert!(parse(&["wallet", "address", "rescan", "--depth", "500"]).is_ok());
+        // A payment link may carry the amount; receive takes an amount and a QR flag.
+        assert!(parse(&["wallet", "send", "kaspa:qq?amount=1"]).is_ok());
+        assert!(parse(&["wallet", "receive", "--amount", "2.5", "--qr"]).is_ok());
+        assert!(parse(&["wallet", "backup", "--key", "1"]).is_ok());
     }
 
     #[test]

@@ -456,10 +456,36 @@ pub enum SendStatus {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WalletNotice {
     pub seq: u64,
+    pub level: NoticeLevel,
     pub wallet: String,
     pub account: Option<String>,
     pub text: String,
     pub txid: Option<String>,
+}
+
+impl WalletNotice {
+    /// A notice on no transaction in particular.
+    pub fn new(level: NoticeLevel, text: impl Into<String>) -> Self {
+        Self {
+            seq: 0,
+            level,
+            wallet: String::new(),
+            account: None,
+            text: text.into(),
+            txid: None,
+        }
+    }
+}
+
+/// What a [`WalletNotice`] tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeLevel {
+    /// Funds moved, or the wallets locked.
+    Activity,
+    /// A request finished ("Created the account").
+    Done,
+    /// A request failed.
+    Failed,
 }
 
 /// Fee levels from the node's estimate.
@@ -510,10 +536,6 @@ pub struct WalletsState {
     /// An operation in progress (opening, creating, scanning…), by wallet file ("" for
     /// none in particular).
     pub busy: BTreeMap<String, String>,
-    /// The last failed operation, for the frontends to show (and clear).
-    pub error: Option<String>,
-    /// The last finished operation worth a line ("Account created").
-    pub notice: Option<String>,
     /// The send per wallet.
     pub send: BTreeMap<String, SendStatus>,
     /// History pages by (wallet, account).
@@ -523,7 +545,8 @@ pub struct WalletsState {
     /// The highest account index a discovery found used, for the import wizard.
     pub discovery: Option<DiscoveryResult>,
     pub fee_rates: Option<FeeRates>,
-    /// Events to toast; the GUI shows those past the last `seq` it saw.
+    /// Events to toast (activity, and requests that finished or failed); the GUI shows
+    /// those past the last `seq` it saw.
     pub notices: Vec<WalletNotice>,
     pub notice_seq: u64,
     /// Why the wallets folder couldn't be used, if so.

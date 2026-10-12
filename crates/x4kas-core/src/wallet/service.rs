@@ -20,9 +20,9 @@ use kaspa_wallet_core::account::descriptor::{AccountDescriptorProperty, AccountD
 use kaspa_wallet_core::derivation::build_derivate_path;
 use kaspa_wallet_core::events::{Events, SyncState};
 use kaspa_wallet_core::prelude::{
-    AccountCreateArgs, AccountCreateArgsBip32, AccountCreateArgsBip32Watch, EncryptionKind, Fees,
-    PaymentDestination, PaymentOutput, PaymentOutputs, PrvKeyDataArgs, PrvKeyDataCreateArgs,
-    Secret, TransactionRecord, Wallet, WalletCreateArgs,
+    AccountCreateArgs, AccountCreateArgsBip32, AccountCreateArgsBip32Watch, AccountId,
+    EncryptionKind, Fees, PaymentDestination, PaymentOutput, PaymentOutputs, PrvKeyDataArgs,
+    PrvKeyDataCreateArgs, PrvKeyDataId, Secret, TransactionRecord, Wallet, WalletCreateArgs,
 };
 use kaspa_wallet_core::rpc::{DynRpcApi, Rpc};
 use kaspa_wallet_core::storage::keydata::{PrvKeyDataVariant, PrvKeyDataVariantKind};
@@ -230,6 +230,34 @@ pub struct Discovery {
     pub addresses_per_chain: u32,
     /// Whether the address index's history counted (else only UTXOs held now).
     pub history_checked: bool,
+}
+
+/// What [`WalletRegistry::find_accounts`] found on a key, and the accounts it created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundAccounts {
+    pub discovery: Discovery,
+    /// The account indexes created, ascending (none when the wallet had them all).
+    pub created: Vec<u64>,
+}
+
+impl FoundAccounts {
+    /// The outcome in a line, for the user.
+    pub fn summary(&self) -> String {
+        match (self.discovery.last_used, self.created.as_slice()) {
+            (None, _) => "No used account found".to_string(),
+            (Some(last), []) => {
+                format!("Accounts are used up to {last}: the wallet has them all")
+            }
+            (Some(last), created) => format!(
+                "Accounts are used up to {last}: created {}",
+                created
+                    .iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
 }
 
 impl Discovery {
@@ -1129,10 +1157,14 @@ impl WalletRegistry {
                 tracing::info!(file, "closing a wallet of another network");
                 let _ = self.close(&file).await;
                 let mut app = self.app.write().await;
-                app.wallets.notice = Some(format!(
-                    "Closed `{file}`: it was opened on {}; open it again on this network",
-                    handle.network
+                app.wallets.push_notice(WalletNotice::new(
+                    NoticeLevel::Done,
+                    format!(
+                        "Closed `{file}`: it was opened on {}; open it again on this network",
+                        handle.network
+                    ),
                 ));
+                app.mark_dirty();
                 continue;
             }
             // A send in flight finishes on the node it started with.
@@ -1288,29 +1320,8 @@ impl WalletRegistry {
         request: u64,
     ) -> Result<RevealedSecret> {
         let handle = self.handle(file)?;
-        let wallet = handle.wallet.clone();
-        let keys = wallet
-            .clone()
-            .as_api()
-            .prv_key_data_enumerate()
-            .await
-            .map_err(err)?;
-        let info = keys
-            .iter()
-            .find(|k| k.id.to_string() == key_id)
-            .ok_or_else(|| anyhow!("no such key in this wallet"))?;
-        if info.is_encrypted && payment_secret.is_none() {
-            bail!("this key needs its BIP39 passphrase");
-        }
-        let data = wallet
-            .store()
-            .as_prv_key_data_store()
-            .map_err(err)?
-            .load_key_data(&wallet_secret, &info.id)
-            .await
-            .map_err(|e| anyhow!("{e}"))?
-            .ok_or_else(|| anyhow!("the key's data is missing from the wallet file"))?;
-        let payment = payment_secret.filter(|_| info.is_encrypted);
+        let (data, payment) =
+            load_key_data(&handle.wallet, key_id, &wallet_secret, payment_secret).await?;
         let variant = data
             .as_variant(payment.as_ref())
             .map_err(|e| anyhow!("{e}"))?;
@@ -1404,7 +1415,8 @@ impl WalletRegistry {
         Ok(())
     }
 
-    /// Create an HD account on one of the wallet's keys, at `index` or the next free one.
+    /// Create an HD account on one of the wallet's keys, at the index after the key's
+    /// highest, so the accounts never leave a gap other wallets' recovery stops at.
     pub async fn create_account(
         &self,
         file: &str,
@@ -1412,54 +1424,64 @@ impl WalletRegistry {
         key_id: &str,
         passphrase: Option<Secret>,
         name: Option<String>,
-        index: Option<u64>,
     ) -> Result<String> {
         let handle = self.handle(file)?;
         let wallet = &handle.wallet;
-        let keys = wallet
-            .clone()
-            .as_api()
-            .prv_key_data_enumerate()
-            .await
-            .map_err(err)?;
-        let key = keys
+        let key = key_by_id(wallet, key_id).await?;
+        let index = account_indexes(wallet, &key)
             .iter()
-            .find(|k| k.id.to_string() == key_id)
-            .ok_or_else(|| anyhow!("no such key in this wallet"))?;
-        let index = match index {
-            Some(i) => Some(i),
-            None => {
-                // The next index past the key's highest, not its account count.
-                let used: Vec<u64> = wallet
-                    .active_accounts()
-                    .collect()
-                    .into_iter()
-                    .filter(|a| a.prv_key_data_id().ok() == Some(&key.id))
-                    .filter_map(|a| a.as_derivation_capable().ok().map(|d| d.account_index()))
-                    .collect();
-                Some(used.iter().max().map(|m| m + 1).unwrap_or(0))
-            }
-        };
-        let guard = wallet.guard();
-        let guard = guard.lock().await;
-        let account_args = AccountCreateArgs::Bip32 {
-            prv_key_data_args: PrvKeyDataArgs::new(key.id, passphrase),
-            account_args: AccountCreateArgsBip32::new(name.filter(|n| !n.trim().is_empty()), index),
-        };
-        let account = wallet
-            .create_account(&wallet_secret, account_args, true, &guard)
-            .await
-            .map_err(err)?;
-        let id = *account.id();
-        wallet
-            .activate_accounts(Some(&[id]), &guard)
-            .await
-            .map_err(err)?;
-        drop(guard);
+            .max()
+            .map_or(0, |m| m + 1);
+        let ids =
+            create_accounts_at(wallet, &wallet_secret, key, passphrase, &[(index, name)]).await?;
         tracing::info!(file, index, "account created");
         self.refresh(file).await;
         self.backup_wallet_file(file);
-        Ok(id.to_string())
+        Ok(ids[0].to_string())
+    }
+
+    /// Look for a key's used BIP44 accounts, as a discovery does for a mnemonic (on a
+    /// connection of its own), and create every account up to the last used one the
+    /// wallet lacks: an account another wallet made past a gap, without a typed index.
+    pub async fn find_accounts(
+        &self,
+        file: &str,
+        wallet_secret: Secret,
+        key_id: &str,
+        passphrase: Option<Secret>,
+        address_extent: u32,
+        account_extent: u32,
+    ) -> Result<FoundAccounts> {
+        let handle = self.handle(file)?;
+        let wallet = &handle.wallet;
+        let (data, passphrase) = load_key_data(wallet, key_id, &wallet_secret, passphrase).await?;
+        let (client, scanner) = self.scan_wallet().await?;
+        let result = self
+            .scan_accounts(
+                &scanner,
+                &data,
+                passphrase.clone(),
+                address_extent,
+                account_extent,
+            )
+            .await;
+        let _ = client.disconnect().await;
+        let discovery = result?;
+        let have = account_indexes(wallet, &data.id);
+        let missing: Vec<(u64, Option<String>)> = discovery
+            .last_used
+            .map_or(0..0, |last| 0..u64::from(last) + 1)
+            .filter(|i| !have.contains(i))
+            .map(|i| (i, None))
+            .collect();
+        if !missing.is_empty() {
+            create_accounts_at(wallet, &wallet_secret, data.id, passphrase, &missing).await?;
+            self.refresh(file).await;
+            self.backup_wallet_file(file);
+        }
+        let created: Vec<u64> = missing.into_iter().map(|(i, _)| i).collect();
+        tracing::info!(file, created = created.len(), "accounts found");
+        Ok(FoundAccounts { discovery, created })
     }
 
     /// Add a watch-only HD account from an extended public key (kpub/xpub).
@@ -1571,6 +1593,28 @@ impl WalletRegistry {
         address_extent: u32,
         account_extent: u32,
     ) -> Result<Discovery> {
+        use kaspa_wallet_core::storage::PrvKeyData;
+
+        let phrase = normalize_phrase(mnemonic.as_str().map_err(err)?);
+        let mnemonic = Mnemonic::new(&phrase, Language::English)
+            .map_err(|e| anyhow!("not a valid mnemonic: {e}"))?;
+        let key = PrvKeyData::try_new_from_mnemonic(
+            mnemonic,
+            passphrase.as_ref(),
+            EncryptionKind::XChaCha20Poly1305,
+        )
+        .map_err(err)?;
+        let (client, wallet) = self.scan_wallet().await?;
+        let result = self
+            .scan_accounts(&wallet, &key, passphrase, address_extent, account_extent)
+            .await;
+        let _ = client.disconnect().await;
+        result
+    }
+
+    /// A connection to the current target and a wallet in memory over it, for scanning
+    /// accounts without the open wallets' clients (the caller disconnects it).
+    async fn scan_wallet(&self) -> Result<(Arc<KaspaRpcClient>, Arc<Wallet>)> {
         let target = self
             .target
             .lock()
@@ -1606,12 +1650,7 @@ impl WalletRegistry {
         )
         .map_err(err)?
         .to_arc();
-        let phrase = normalize_phrase(mnemonic.as_str().map_err(err)?);
-        let result = self
-            .scan_accounts(&wallet, &phrase, passphrase, address_extent, account_extent)
-            .await;
-        let _ = client.disconnect().await;
-        result
+        Ok((client, wallet))
     }
 
     /// The SDK's `scan_bip44_accounts`, which counts an account used only by the UTXOs
@@ -1620,22 +1659,13 @@ impl WalletRegistry {
     async fn scan_accounts(
         &self,
         wallet: &Arc<Wallet>,
-        phrase: &str,
+        key: &kaspa_wallet_core::storage::PrvKeyData,
         passphrase: Option<Secret>,
         address_extent: u32,
         account_extent: u32,
     ) -> Result<Discovery> {
         use kaspa_wallet_core::account::{BIP32_ACCOUNT_KIND, bip32::Bip32};
-        use kaspa_wallet_core::storage::PrvKeyData;
 
-        let mnemonic = Mnemonic::new(phrase, Language::English)
-            .map_err(|e| anyhow!("not a valid mnemonic: {e}"))?;
-        let key = PrvKeyData::try_new_from_mnemonic(
-            mnemonic,
-            passphrase.as_ref(),
-            EncryptionKind::XChaCha20Poly1305,
-        )
-        .map_err(err)?;
         let store = self
             .index
             .lock()
@@ -2926,6 +2956,7 @@ impl WalletRegistry {
         tracing::info!(file, "wallet: {}", row.kind.label());
         app.wallets.push_notice(WalletNotice {
             seq: 0,
+            level: NoticeLevel::Activity,
             wallet: file.to_string(),
             account,
             text,
@@ -3043,6 +3074,95 @@ fn account_view(acc: &Arc<dyn Account>) -> AccountView {
 
 /// The path of a chain's addresses: the SDK's for the kinds it knows (which panics on
 /// others), relative to the extended key for a watch-only account.
+/// A key of the wallet's by its id.
+async fn key_by_id(wallet: &Arc<Wallet>, key_id: &str) -> Result<PrvKeyDataId> {
+    wallet
+        .clone()
+        .as_api()
+        .prv_key_data_enumerate()
+        .await
+        .map_err(err)?
+        .iter()
+        .find(|k| k.id.to_string() == key_id)
+        .map(|k| k.id)
+        .ok_or_else(|| anyhow!("no such key in this wallet"))
+}
+
+/// The BIP44 indexes of a key's accounts.
+fn account_indexes(wallet: &Arc<Wallet>, key: &PrvKeyDataId) -> BTreeSet<u64> {
+    wallet
+        .active_accounts()
+        .collect()
+        .into_iter()
+        .filter(|a| a.prv_key_data_id().ok() == Some(key))
+        .filter_map(|a| a.as_derivation_capable().ok().map(|d| d.account_index()))
+        .collect()
+}
+
+/// Create and activate HD accounts on a key at the given indexes, with their names.
+async fn create_accounts_at(
+    wallet: &Arc<Wallet>,
+    wallet_secret: &Secret,
+    key: PrvKeyDataId,
+    passphrase: Option<Secret>,
+    accounts: &[(u64, Option<String>)],
+) -> Result<Vec<AccountId>> {
+    let guard = wallet.guard();
+    let guard = guard.lock().await;
+    let mut ids = Vec::new();
+    for (index, name) in accounts {
+        let account_args = AccountCreateArgs::Bip32 {
+            prv_key_data_args: PrvKeyDataArgs::new(key, passphrase.clone()),
+            account_args: AccountCreateArgsBip32::new(
+                name.clone().filter(|n| !n.trim().is_empty()),
+                Some(*index),
+            ),
+        };
+        let account = wallet
+            .create_account(wallet_secret, account_args, true, &guard)
+            .await
+            .map_err(err)?;
+        ids.push(*account.id());
+    }
+    wallet
+        .activate_accounts(Some(&ids), &guard)
+        .await
+        .map_err(err)?;
+    Ok(ids)
+}
+
+/// A key's data, decrypted with the wallet's password, and the BIP39 passphrase it
+/// needs (`None` when it has none; an error when it has one and none was given).
+async fn load_key_data(
+    wallet: &Arc<Wallet>,
+    key_id: &str,
+    wallet_secret: &Secret,
+    payment_secret: Option<Secret>,
+) -> Result<(kaspa_wallet_core::storage::PrvKeyData, Option<Secret>)> {
+    let keys = wallet
+        .clone()
+        .as_api()
+        .prv_key_data_enumerate()
+        .await
+        .map_err(err)?;
+    let info = keys
+        .iter()
+        .find(|k| k.id.to_string() == key_id)
+        .ok_or_else(|| anyhow!("no such key in this wallet"))?;
+    if info.is_encrypted && payment_secret.is_none() {
+        bail!("this key needs its BIP39 passphrase");
+    }
+    let data = wallet
+        .store()
+        .as_prv_key_data_store()
+        .map_err(err)?
+        .load_key_data(wallet_secret, &info.id)
+        .await
+        .map_err(|e| anyhow!("{e}"))?
+        .ok_or_else(|| anyhow!("the key's data is missing from the wallet file"))?;
+    Ok((data, payment_secret.filter(|_| info.is_encrypted)))
+}
+
 fn derivation_base(kind: &str, account_index: u64, cosigner: u32, ty: AddressType) -> String {
     let chain = match ty {
         AddressType::Receive => 0,
@@ -3135,6 +3255,28 @@ mod tests {
         assert!(password_problem("correct horse").is_none());
         // Counted in characters, not bytes.
         assert!(password_problem("ééééééééé").is_some());
+    }
+
+    #[test]
+    fn found_accounts_summary() {
+        let found = |last_used, created: Vec<u64>| FoundAccounts {
+            discovery: Discovery {
+                last_used,
+                accounts_searched: 10,
+                addresses_per_chain: 100,
+                history_checked: true,
+            },
+            created,
+        };
+        assert_eq!(found(None, vec![]).summary(), "No used account found");
+        assert_eq!(
+            found(Some(1), vec![]).summary(),
+            "Accounts are used up to 1: the wallet has them all"
+        );
+        assert_eq!(
+            found(Some(4), vec![2, 3, 4]).summary(),
+            "Accounts are used up to 4: created 2, 3, 4"
+        );
     }
 
     #[test]
@@ -3342,16 +3484,9 @@ mod tests {
 
         // A third account goes to the next free index.
         let key = view.keys[0].id.clone();
-        reg.create_account(
-            &file,
-            Secret::from(PW),
-            &key,
-            None,
-            Some("Savings".into()),
-            None,
-        )
-        .await
-        .unwrap();
+        reg.create_account(&file, Secret::from(PW), &key, None, Some("Savings".into()))
+            .await
+            .unwrap();
         let view = app.read().await.wallets.open.get(&file).cloned().unwrap();
         let a2 = view
             .accounts

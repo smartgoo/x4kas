@@ -32,8 +32,7 @@ use x4kas_core::wallet::{
     AccountView, AmountUnit, Chain, CoinControl, CreateWallet, GAP_LIMIT, HistoryKind, KeyView,
     LabelKind, MAX_FEE_RATE, Outpoint, PaymentUri, PrivacyReport, PskbDone, PskbSummary, QrMatrix,
     Secret, SendDraft, SendPreview, SendStatus, SendTarget, SendWarning, SyncView, UtxoRow,
-    UtxoState, WalletCommand, WalletsState, address_groups, parse_send_amount, password_problem,
-    zeroize_string,
+    UtxoState, WalletCommand, address_groups, parse_send_amount, password_problem, zeroize_string,
 };
 use x4kas_core::watch::validate_address;
 
@@ -227,7 +226,15 @@ enum Dialog {
         key_id: String,
         needs_passphrase: bool,
         name: String,
-        index: String,
+        /// The BIP44 index it will get: the one after the key's highest.
+        index: u64,
+        password: Pw,
+        passphrase: Pw,
+    },
+    /// Look for a key's used accounts and create the ones the wallet lacks.
+    FindAccounts {
+        key_id: String,
+        needs_passphrase: bool,
         password: Pw,
         passphrase: Pw,
     },
@@ -387,6 +394,9 @@ pub struct WalletTab {
     lock_seen: u64,
     /// Wallets auto-lock closed, hidden until they report closed.
     locking: BTreeSet<String>,
+    /// The receive address the receive card shows, by (wallet, account): one already
+    /// derived, by index. None: the newest.
+    receive_index: BTreeMap<(String, String), u32>,
     /// The receive card's payment request: an amount (KAS) and a message.
     request_amount: String,
     request_message: String,
@@ -600,8 +610,8 @@ impl WalletTab {
                 let open = self.is_shown(app, &f.file);
                 let selected = app.wallets.selected.as_deref() == Some(f.file.as_str());
                 ui.horizontal(|ui| {
-                    let icon = if open { "🔓" } else { "🔒" };
-                    let text = RichText::new(format!("{icon} {}", f.display_name()));
+                    wallet_icon(ui, open);
+                    let text = RichText::new(f.display_name());
                     let text = if selected {
                         text.color(theme::TEXT_BRIGHT)
                     } else {
@@ -672,7 +682,7 @@ impl WalletTab {
                     let r = ui
                         .label(RichText::new(format!("🔑 {name}")).color(theme::LABEL))
                         .on_hover_text(format!(
-                            "A BIP32 key (mnemonic){}\n{}\nId: {}\nRight-click to show its recovery phrase",
+                            "A BIP32 key (mnemonic){}\n{}\nId: {}\nRight-click to show its recovery phrase or find its used accounts",
                             if key.has_passphrase {
                                 ", with a BIP39 passphrase"
                             } else {
@@ -690,6 +700,22 @@ impl WalletTab {
                             self.backup_dialog(key, i);
                             ui.close();
                         }
+                        if ui
+                            .button("Find used accounts…")
+                            .on_hover_text(
+                                "Look on the node for this key's accounts that hold or held \
+                                 funds and add those the wallet lacks",
+                            )
+                            .clicked()
+                        {
+                            self.dialog = Some(Dialog::FindAccounts {
+                                key_id: key.id.clone(),
+                                needs_passphrase: key.has_passphrase,
+                                password: Pw::default(),
+                                passphrase: Pw::default(),
+                            });
+                            ui.close();
+                        }
                     });
                     if !key.backed_up
                         && ui
@@ -701,16 +727,21 @@ impl WalletTab {
                     }
                     if ui
                         .small_button("+ Account")
-                        .on_hover_text(
-                            "A new HD account on this key (next BIP44 index, or one you pick)",
-                        )
+                        .on_hover_text("A new HD account on this key, at the next BIP44 index")
                         .clicked()
                     {
+                        let index = wallet
+                            .accounts
+                            .iter()
+                            .filter(|a| a.key_id.as_deref() == Some(key.id.as_str()))
+                            .filter_map(|a| a.account_index)
+                            .max()
+                            .map_or(0, |m| m + 1);
                         self.dialog = Some(Dialog::NewAccount {
                             key_id: key.id.clone(),
                             needs_passphrase: key.has_passphrase,
                             name: String::new(),
-                            index: String::new(),
+                            index,
                             password: Pw::default(),
                             passphrase: Pw::default(),
                         });
@@ -813,7 +844,6 @@ impl WalletTab {
     // --- The page ---
 
     fn page(&mut self, ui: &mut Ui, app: &mut App, cmd_tx: &CommandSender, table_height: f32) {
-        self.status_lines(ui, &mut app.wallets);
         self.privacy_note(ui, app);
         let Some(file) = app
             .wallets
@@ -823,11 +853,14 @@ impl WalletTab {
         else {
             card(ui, "Wallet", |ui| {
                 placeholder(ui, "Open a wallet in the list, or create one.");
-                ui.label(RichText::new(
-                    "Wallets are HD (BIP32/BIP44) wallets of rusty-kaspa's wallet SDK, kept encrypted \
-                     under ~/.x4kas/wallets/. Several can be open at once; each follows the node x4kas is \
-                     connected to.",
-                ).weak());
+                ui.add_space(ui.text_style_height(&egui::TextStyle::Body));
+                ui.label(
+                    RichText::new(
+                        "Wallets are HD (BIP32/BIP44) built using rusty-kaspa's wallet SDK, stored \
+                         encrypted in ~/.x4kas/wallets/",
+                    )
+                    .weak(),
+                );
             });
             return;
         };
@@ -835,16 +868,9 @@ impl WalletTab {
         // Header: the wallet, its sync state and actions.
         card_with_header(
             ui,
-            wallet.file.display_name(),
+            &format!("Wallet: {}", wallet.file.display_name()),
             self,
             |ui, this| {
-                let (text, color) = sync_chip(&wallet.sync);
-                ui.label(RichText::new(text).color(color));
-                ui.label(RichText::new(format!("| {}", wallet.network)).weak());
-                if app.connection == ActiveConnection::Resolver {
-                    ui.label(RichText::new("| public node ⚠").color(theme::WARN))
-                        .on_hover_text(RESOLVER_PRIVACY);
-                }
                 ui.menu_button("⋯", |ui| {
                     if ui.button("Rename…").clicked() {
                         this.dialog = Some(Dialog::RenameWallet {
@@ -890,6 +916,15 @@ impl WalletTab {
                 });
             },
             |ui, this| {
+                ui.horizontal(|ui| {
+                    let (text, color) = sync_chip(&wallet.sync);
+                    ui.label(RichText::new(text).color(color));
+                    if app.connection == ActiveConnection::Resolver {
+                        ui.label(RichText::new("| public node ⚠").color(theme::WARN))
+                            .on_hover_text(RESOLVER_PRIVACY);
+                    }
+                });
+                ui.label(RichText::new(&wallet.network).weak());
                 let total = wallet.total();
                 for (i, key) in wallet.keys.iter().enumerate() {
                     if key.backed_up {
@@ -972,28 +1007,6 @@ impl WalletTab {
         ui.add_space(4.0);
     }
 
-    fn status_lines(&mut self, ui: &mut Ui, w: &mut WalletsState) {
-        let mut clear_error = false;
-        let mut clear_notice = false;
-        if let Some(e) = &w.error {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("⚠ {e}")).color(theme::ERROR));
-                clear_error = ui.small_button("×").clicked();
-            });
-        } else if let Some(n) = &w.notice {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(n).color(theme::OK));
-                clear_notice = ui.small_button("×").clicked();
-            });
-        }
-        if clear_error {
-            w.error = None;
-        }
-        if clear_notice {
-            w.notice = None;
-        }
-    }
-
     fn overview(
         &mut self,
         ui: &mut Ui,
@@ -1038,21 +1051,51 @@ impl WalletTab {
                 });
             });
             card(right, "Receive", |ui| {
-                match &a.receive_address {
-                    Some(r) => {
-                        address(ui, r);
-                        let index = a
-                            .addresses
-                            .iter()
-                            .filter(|x| x.chain == Chain::Receive)
-                            .map(|x| x.index)
-                            .max();
+                // The newest receive address, or an earlier one picked to hand out again.
+                let mut derived: Vec<(u32, &str)> = a
+                    .addresses
+                    .iter()
+                    .filter(|x| x.chain == Chain::Receive)
+                    .map(|x| (x.index, x.address.as_str()))
+                    .collect();
+                derived.sort_unstable_by_key(|(i, _)| *i);
+                let key = (file.to_string(), a.id.clone());
+                let picked = self
+                    .receive_index
+                    .get(&key)
+                    .and_then(|i| derived.iter().find(|(x, _)| x == i))
+                    .or(derived.last())
+                    .copied();
+                let shown = match picked {
+                    Some((i, r)) => Some((Some(i), r.to_string())),
+                    None => a.receive_address.clone().map(|r| (None, r)),
+                };
+                match shown {
+                    Some((index, r)) => {
+                        address_bare(ui, &r);
                         if let Some(i) = index {
-                            ui.label(
-                                RichText::new(format!("receive address {i} of the account")).weak(),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("receive address at idx").weak());
+                                let mut chosen = i;
+                                egui::ComboBox::from_id_salt(("receive_index", &key))
+                                    .selected_text(i.to_string())
+                                    .width(60.0)
+                                    .show_ui(ui, |ui| {
+                                        for (x, _) in derived.iter().rev() {
+                                            ui.selectable_value(&mut chosen, *x, x.to_string());
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text(
+                                        "Hand out an address derived before; New address derives \
+                                         the next one",
+                                    );
+                                if chosen != i {
+                                    self.receive_index.insert(key.clone(), chosen);
+                                }
+                            });
                         }
-                        self.payment_request(ui, r);
+                        self.payment_request(ui, &r);
                     }
                     None => placeholder(ui, "—"),
                 }
@@ -1084,6 +1127,7 @@ impl WalletTab {
                         .on_hover_text(hover)
                         .clicked()
                     {
+                        self.receive_index.remove(&(file.to_string(), a.id.clone()));
                         send(
                             cmd_tx,
                             WalletCommand::NewAddress {
@@ -1102,13 +1146,7 @@ impl WalletTab {
                 kv(ui, "Name", a.display_name());
                 kv(ui, "Kind", a.kind_label());
                 if let Some(i) = a.account_index {
-                    kv(
-                        ui,
-                        "Path",
-                        format!(
-                            "m/44'/111111'/{i}'  (hardened to the account; chain and index are not, so the xpub can follow it)"
-                        ),
-                    );
+                    kv(ui, "Path", format!("m/44'/111111'/{i}'"));
                 }
                 kv(
                     ui,
@@ -1125,8 +1163,23 @@ impl WalletTab {
                             .count()
                     ),
                 );
+                // The current address of each chain, with its derivation index.
+                let index_of = |addr: &str| {
+                    a.addresses
+                        .iter()
+                        .find(|x| x.address == addr)
+                        .map(|x| format!(" (idx: {})", x.index))
+                        .unwrap_or_default()
+                };
+                if let Some(r) = &a.receive_address {
+                    kv_with(ui, &format!("Receive address{}", index_of(r)), |ui| {
+                        address_bare(ui, r)
+                    });
+                }
                 if let Some(c) = &a.change_address {
-                    kv_with(ui, "Change address", |ui| address(ui, c));
+                    kv_with(ui, &format!("Change address{}", index_of(c)), |ui| {
+                        address_bare(ui, c)
+                    });
                 }
                 for x in &a.xpub {
                     kv_with(ui, "Extended public key", |ui| {
@@ -1344,7 +1397,7 @@ impl WalletTab {
                         row.col(|ui| {
                             ui.label(RichText::new(&r.path).weak());
                         });
-                        row.col(|ui| address(ui, &r.address));
+                        row.col(|ui| address_bare(ui, &r.address));
                         row.col(|ui| {
                             ui.label(if r.balance > 0 {
                                 kas(r.balance)
@@ -2791,35 +2844,16 @@ impl WalletTab {
                                 .desired_width(200.0),
                         );
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("BIP44 index");
-                        ui.add(
-                            TextEdit::singleline(index)
-                                .hint_text("next free")
-                                .desired_width(80.0),
-                        );
-                        let shown = index
-                            .trim()
-                            .parse::<u64>()
-                            .map(|i| i.to_string())
-                            .unwrap_or_else(|_| "n".into());
-                        ui.label(RichText::new(format!("m/44'/111111'/{shown}'")).weak());
-                    });
-                    let index_ok = index.trim().is_empty()
-                        || index.trim().parse::<u64>().is_ok_and(|i| i < (1 << 31));
-                    if !index_ok {
-                        ui.label(
-                            RichText::new("The index must be below 2^31 (it is hardened)")
-                                .color(theme::ERROR),
-                        );
-                    }
+                    ui.label(
+                        RichText::new(format!("Account {index} (m/44'/111111'/{index}')")).weak(),
+                    );
                     password_field(ui, password, "wallet password");
                     if *needs_passphrase {
                         password_field(ui, passphrase, "BIP39 passphrase");
                     }
                     ui.horizontal(|ui| {
                         if ui
-                            .add_enabled(index_ok && !password.is_empty(), primary_button("Create"))
+                            .add_enabled(!password.is_empty(), primary_button("Create"))
                             .clicked()
                         {
                             send(
@@ -2830,7 +2864,45 @@ impl WalletTab {
                                     key_id: key_id.clone(),
                                     passphrase: needs_passphrase.then(|| passphrase.take()),
                                     name: Some(name.trim().to_string()).filter(|n| !n.is_empty()),
-                                    index: index.trim().parse().ok(),
+                                },
+                            );
+                            keep = false;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                    });
+                }) && keep;
+            }
+            Dialog::FindAccounts {
+                key_id,
+                needs_passphrase,
+                password,
+                passphrase,
+            } => {
+                keep = modal_window(ctx, window("Find used accounts"), close, |ui| {
+                    ui.label(format!(
+                        "Looks on the node for this key's accounts that hold funds (or that the \
+                         address index saw used), up to {} unused in a row, and adds every \
+                         account up to the last used one that the wallet lacks.",
+                        x4kas_core::wallet::DISCOVER_ACCOUNTS
+                    ));
+                    password_field(ui, password, "wallet password");
+                    if *needs_passphrase {
+                        password_field(ui, passphrase, "BIP39 passphrase");
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!password.is_empty(), primary_button("Search"))
+                            .clicked()
+                        {
+                            send(
+                                cmd_tx,
+                                WalletCommand::FindAccounts {
+                                    file: file.clone(),
+                                    wallet_secret: password.take(),
+                                    key_id: key_id.clone(),
+                                    passphrase: needs_passphrase.then(|| passphrase.take()),
                                 },
                             );
                             keep = false;
@@ -3471,7 +3543,6 @@ impl WalletTab {
                         let request = self.next_request();
                         b.waiting = Some(request);
                         b.error = None;
-                        app.wallets.error = None;
                         send(
                             cmd_tx,
                             WalletCommand::RevealSecret {
@@ -3821,8 +3892,9 @@ impl WalletTab {
                             (None, None) => {
                                 ui.label(
                                     RichText::new(
-                                        "No used account found: account 0 is created. Add \
-                                         others later with + Account at a chosen index.",
+                                        "No used account found: account 0 is created. If \
+                                         funds turn up later, a key's Find used accounts \
+                                         adds their accounts.",
                                     )
                                     .color(theme::WARN),
                                 );
@@ -3886,7 +3958,7 @@ fn amount_unit(app: &App, usd: bool) -> AmountUnit {
     }
 }
 
-/// A table cell with a label, or a dim "add" link; true when clicked (to edit it).
+/// A table cell with a label, or empty; true when clicked (to edit or add it).
 fn label_cell(ui: &mut Ui, label: Option<&str>) -> bool {
     match label {
         Some(l) => ui
@@ -3895,8 +3967,9 @@ fn label_cell(ui: &mut Ui, label: Option<&str>) -> bool {
             )
             .on_hover_text("Edit the label")
             .clicked(),
+        // The empty cell still takes a click, so rows without a menu entry can be labelled.
         None => ui
-            .add(egui::Label::new(RichText::new("+ label").weak()).sense(egui::Sense::click()))
+            .allocate_response(ui.available_size(), egui::Sense::click())
             .on_hover_text("Add a label")
             .clicked(),
     }
@@ -4096,12 +4169,47 @@ fn warnings_list(ui: &mut Ui, warnings: &[SendWarning]) {
     }
 }
 
+/// A wallet drawn as a billfold with a clasp, the size of a line of text: bright with
+/// a filled clasp while open, dim with an empty one while locked.
+fn wallet_icon(ui: &mut Ui, open: bool) {
+    let h = ui.text_style_height(&egui::TextStyle::Body);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(h * 1.2, h), egui::Sense::hover());
+    response.on_hover_text(if open {
+        "Open"
+    } else {
+        "Locked: click to open"
+    });
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let color = if open { theme::ACCENT } else { theme::TEXT_DIM };
+    let stroke = egui::Stroke::new(1.3_f32, color);
+    let painter = ui.painter();
+    let body = egui::Rect::from_center_size(rect.center(), egui::vec2(h * 1.05, h * 0.72));
+    painter.rect_stroke(body, 2.0, stroke, egui::StrokeKind::Middle);
+    // The flap the clasp sits on, along the right edge.
+    let flap = egui::Rect::from_min_max(
+        egui::pos2(
+            body.right() - body.width() * 0.38,
+            body.center().y - body.height() * 0.2,
+        ),
+        egui::pos2(body.right(), body.center().y + body.height() * 0.2),
+    );
+    painter.rect_stroke(flap, 1.5, stroke, egui::StrokeKind::Middle);
+    let clasp = egui::pos2(flap.left() + flap.width() * 0.4, flap.center().y);
+    if open {
+        painter.circle_filled(clasp, 1.6, color);
+    } else {
+        painter.circle_stroke(clasp, 1.4, egui::Stroke::new(1.0_f32, color));
+    }
+}
+
 fn sync_chip(sync: &SyncView) -> (String, egui::Color32) {
     match sync {
         SyncView::Synced => ("● synced".into(), theme::OK),
         SyncView::NodeSyncing => ("◐ node syncing".into(), theme::WARN),
         SyncView::Connecting => ("◌ connecting".into(), theme::WARN),
-        SyncView::Offline => ("○ offline: connect to a node".into(), theme::TEXT_DIM),
+        SyncView::Offline => ("○ offline".into(), theme::TEXT_DIM),
         SyncView::NoUtxoIndex => ("⚠ the node has no UTXO index".into(), theme::ERROR),
         SyncView::Error(e) => (format!("⚠ {e}"), theme::ERROR),
     }

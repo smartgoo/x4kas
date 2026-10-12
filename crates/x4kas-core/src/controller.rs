@@ -329,7 +329,7 @@ pub fn spawn(
 /// the machine wakes from sleep. Input is what the GUI counts in
 /// `WalletsState::input_seq`; a lock bumps `lock_seq` for the GUI to drop its secrets.
 async fn auto_lock(app: Arc<RwLock<App>>, wallets: Arc<crate::wallet::WalletRegistry>) {
-    use crate::wallet::{AutoLock, WalletNotice, clocks};
+    use crate::wallet::{AutoLock, NoticeLevel, WalletNotice, clocks};
     let (awake, total) = clocks();
     let mut clock = AutoLock::new(awake, total);
     let mut seen_input = app.read().await.wallets.input_seq;
@@ -352,13 +352,8 @@ async fn auto_lock(app: Arc<RwLock<App>>, wallets: Arc<crate::wallet::WalletRegi
         let open: Vec<String> = a.wallets.open.keys().cloned().collect();
         if !open.is_empty() {
             tracing::info!("{}", reason.text());
-            a.wallets.push_notice(WalletNotice {
-                seq: 0,
-                wallet: String::new(),
-                account: None,
-                text: reason.text(),
-                txid: None,
-            });
+            a.wallets
+                .push_notice(WalletNotice::new(NoticeLevel::Activity, reason.text()));
         }
         a.mark_dirty();
         drop(a);

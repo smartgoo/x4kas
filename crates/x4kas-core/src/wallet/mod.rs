@@ -25,9 +25,9 @@ pub use privacy::PrivacyReport;
 pub use pskb::{PskbOutput, PskbSummary, PskbTransaction};
 pub use receive::{GAP_LIMIT, PaymentUri, QrMatrix, address_groups};
 pub use service::{
-    CoinControl, CreateWallet, DISCOVER_ACCOUNTS, DISCOVER_ADDRESSES, Discovery, MAX_FEE_RATE,
-    MIN_PASSWORD_CHARS, SendDraft, SendResult, SendTarget, WalletRegistry, check_positions,
-    file_name_for, generate_mnemonic, init_storage, password_problem, storage_dir,
+    CoinControl, CreateWallet, DISCOVER_ACCOUNTS, DISCOVER_ADDRESSES, Discovery, FoundAccounts,
+    MAX_FEE_RATE, MIN_PASSWORD_CHARS, SendDraft, SendResult, SendTarget, WalletRegistry,
+    check_positions, file_name_for, generate_mnemonic, init_storage, password_problem, storage_dir,
     validate_mnemonic,
 };
 pub use settings::{AUTO_LOCK_CHOICES, AutoLock, LockReason, WalletSettings, clocks};

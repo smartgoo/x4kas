@@ -17,7 +17,7 @@ use x4kas_core::app::App;
 use x4kas_core::controller::RemoteTarget;
 use x4kas_core::format::{format_sompi_exact, format_usd_exact, sompi_to_usd};
 use x4kas_core::wallet::{
-    AccountView, AmountUnit, Chain, CoinControl, CreateWallet, GAP_LIMIT, LabelKind,
+    AccountView, AmountUnit, Chain, CoinControl, CreateWallet, GAP_LIMIT, KeyView, LabelKind,
     OpenWalletView, Outpoint, PaymentUri, PskbDone, PskbSummary, QrMatrix, Secret, SendDraft,
     SendPreview, SendTarget, UtxoRow, WalletRegistry, address_groups, check_positions,
     generate_mnemonic, parse_send_amount, validate_mnemonic,
@@ -274,7 +274,7 @@ pub enum AccountCommand {
         #[arg(long)]
         wallet: Option<String>,
     },
-    /// Create an HD account on a key, at the next free BIP44 index or a given one
+    /// Create an HD account on a key, at the next BIP44 index
     Create {
         #[arg(long)]
         wallet: Option<String>,
@@ -283,9 +283,14 @@ pub enum AccountCommand {
         key: Option<String>,
         #[arg(long)]
         name: Option<String>,
-        /// The BIP44 account index (m/44'/111111'/<index>')
+    },
+    /// Look on the node for a key's used accounts and create those the wallet lacks
+    Find {
         #[arg(long)]
-        index: Option<u64>,
+        wallet: Option<String>,
+        /// The key (its id, or its position from 1); the first by default
+        #[arg(long)]
+        key: Option<String>,
     },
     /// Add a key (a mnemonic, asked for) to a wallet, with its first account
     AddKey {
@@ -792,6 +797,22 @@ impl Session {
             .ok_or_else(|| anyhow!("no such account (see `x4kas-cli wallet account list`)"))
     }
 
+    /// A key by its id or its position from 1; the first when none is given.
+    async fn key(&self, file: &str, key: Option<&str>) -> Result<KeyView> {
+        let view = self.view(file).await?;
+        match key {
+            None => view.keys.first(),
+            Some(k) => view
+                .keys
+                .iter()
+                .enumerate()
+                .find(|(i, kv)| kv.id == k || (i + 1).to_string() == k)
+                .map(|(_, kv)| kv),
+        }
+        .cloned()
+        .ok_or_else(|| anyhow!("no such key (see `x4kas-cli wallet account list`)"))
+    }
+
     async fn close(&self) {
         self.reg.close_all().await;
     }
@@ -879,7 +900,7 @@ async fn run_in(s: &Session, cmd: WalletCommand) -> Result<()> {
                     }
                     None => {
                         eprintln!(
-                            "no used account found: account 0 will be created (add others with `account create --index`)"
+                            "no used account found: account 0 will be created (if funds turn up later, `wallet account find` adds their accounts)"
                         );
                         1
                     }
@@ -1195,32 +1216,48 @@ async fn account(s: &Session, cmd: AccountCommand) -> Result<()> {
             }
             Ok(())
         }
-        AccountCommand::Create {
-            wallet,
-            key,
-            name,
-            index,
-        } => {
+        AccountCommand::Create { wallet, key, name } => {
             let (file, secret) = s.open(wallet.as_deref(), false).await?;
-            let view = s.view(&file).await?;
-            let k = match key.as_deref() {
-                None => view.keys.first(),
-                Some(k) => view
-                    .keys
-                    .iter()
-                    .enumerate()
-                    .find(|(i, kv)| kv.id == k || (i + 1).to_string() == k)
-                    .map(|(_, kv)| kv),
-            }
-            .ok_or_else(|| anyhow!("no such key (see `x4kas-cli wallet account list`)"))?
-            .clone();
+            let k = s.key(&file, key.as_deref()).await?;
             let pass = passphrase(k.has_passphrase)?;
             let id = s
                 .reg
-                .create_account(&file, secret, &k.id, pass, name, index)
+                .create_account(&file, secret, &k.id, pass, name)
                 .await?;
             let view = s.view(&file).await?;
             if let Some(a) = view.account(&id) {
+                println!(
+                    "{} | index {} | {}",
+                    a.display_name(),
+                    a.account_index.unwrap_or(0),
+                    a.receive_address.as_deref().unwrap_or("—")
+                );
+            }
+            Ok(())
+        }
+        AccountCommand::Find { wallet, key } => {
+            let (file, secret) = s.open(wallet.as_deref(), true).await?;
+            let k = s.key(&file, key.as_deref()).await?;
+            let pass = passphrase(k.has_passphrase)?;
+            eprintln!("looking for used accounts…");
+            let found = s
+                .reg
+                .find_accounts(
+                    &file,
+                    secret,
+                    &k.id,
+                    pass,
+                    x4kas_core::wallet::DISCOVER_ADDRESSES,
+                    x4kas_core::wallet::DISCOVER_ACCOUNTS,
+                )
+                .await?;
+            eprintln!("searched {}", found.discovery.searched());
+            eprintln!("{}", found.summary());
+            let view = s.view(&file).await?;
+            for a in view.accounts.iter().filter(|a| {
+                a.key_id.as_deref() == Some(k.id.as_str())
+                    && a.account_index.is_some_and(|i| found.created.contains(&i))
+            }) {
                 println!(
                     "{} | index {} | {}",
                     a.display_name(),

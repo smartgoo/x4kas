@@ -62,7 +62,13 @@ pub enum WalletCommand {
         key_id: String,
         passphrase: Option<Secret>,
         name: Option<String>,
-        index: Option<u64>,
+    },
+    /// Look for a key's used accounts and create the ones the wallet lacks.
+    FindAccounts {
+        file: String,
+        wallet_secret: Secret,
+        key_id: String,
+        passphrase: Option<Secret>,
     },
     ImportXpub {
         file: String,
@@ -218,6 +224,7 @@ impl WalletCommand {
             WalletCommand::Delete(_) => "Delete",
             WalletCommand::AddKey { .. } => "AddKey",
             WalletCommand::CreateAccount { .. } => "CreateAccount",
+            WalletCommand::FindAccounts { .. } => "FindAccounts",
             WalletCommand::ImportXpub { .. } => "ImportXpub",
             WalletCommand::RenameAccount { .. } => "RenameAccount",
             WalletCommand::NewAddress { .. } => "NewAddress",
@@ -261,6 +268,7 @@ impl WalletCommand {
             | WalletCommand::ChangeSecret { file, .. }
             | WalletCommand::AddKey { file, .. }
             | WalletCommand::CreateAccount { file, .. }
+            | WalletCommand::FindAccounts { file, .. }
             | WalletCommand::ImportXpub { file, .. }
             | WalletCommand::RenameAccount { file, .. }
             | WalletCommand::NewAddress { file, .. }
@@ -350,8 +358,9 @@ impl PanicCleanup {
     pub fn apply(&self, w: &mut WalletsState) {
         const FAILED: &str = "the request failed unexpectedly; see the log";
         let kind = self.kind;
-        w.error = Some(format!(
-            "The wallet request ({kind}) failed unexpectedly; see the log"
+        w.push_notice(WalletNotice::new(
+            NoticeLevel::Failed,
+            format!("The wallet request ({kind}) failed unexpectedly; see the log"),
         ));
         let key = self.file.as_deref().unwrap_or(NO_FILE);
         w.busy.remove(key);
@@ -479,14 +488,17 @@ impl Drop for SendRunning<'_> {
 async fn fail(app: &Arc<RwLock<App>>, what: &str, e: anyhow::Error) {
     tracing::warn!("wallet: {what}: {e:#}");
     let mut app = app.write().await;
-    app.wallets.error = Some(format!("{what}: {e:#}"));
+    app.wallets.push_notice(WalletNotice::new(
+        NoticeLevel::Failed,
+        format!("{what}: {e:#}"),
+    ));
     app.mark_dirty();
 }
 
 async fn done(app: &Arc<RwLock<App>>, notice: impl Into<String>) {
     let mut app = app.write().await;
-    app.wallets.notice = Some(notice.into());
-    app.wallets.error = None;
+    app.wallets
+        .push_notice(WalletNotice::new(NoticeLevel::Done, notice));
     app.mark_dirty();
 }
 
@@ -654,9 +666,8 @@ pub async fn run(
             key_id,
             passphrase,
             name,
-            index,
         } => match reg
-            .create_account(&file, wallet_secret, &key_id, passphrase, name, index)
+            .create_account(&file, wallet_secret, &key_id, passphrase, name)
             .await
         {
             Ok(id) => {
@@ -667,6 +678,41 @@ pub async fn run(
             }
             Err(e) => fail(&app, "Couldn't create the account", e).await,
         },
+        WalletCommand::FindAccounts {
+            file,
+            wallet_secret,
+            key_id,
+            passphrase,
+        } => {
+            let result = while_busy(
+                &app,
+                &file,
+                "Looking for accounts…",
+                reg.find_accounts(
+                    &file,
+                    wallet_secret,
+                    &key_id,
+                    passphrase,
+                    super::DISCOVER_ADDRESSES,
+                    super::DISCOVER_ACCOUNTS,
+                ),
+            )
+            .await;
+            match result {
+                Ok(found) => {
+                    done(
+                        &app,
+                        format!(
+                            "{} (searched {})",
+                            found.summary(),
+                            found.discovery.searched()
+                        ),
+                    )
+                    .await
+                }
+                Err(e) => fail(&app, "Couldn't look for accounts", e).await,
+            }
+        }
         WalletCommand::ImportXpub {
             file,
             wallet_secret,
@@ -1110,7 +1156,7 @@ mod tests {
             })
         ));
         assert!(w.busy.is_empty());
-        assert!(w.error.is_some());
+        assert!(w.notices.iter().any(|n| n.level == NoticeLevel::Failed));
         // Another wallet's send is left alone.
         assert_eq!(w.send["v"], SendStatus::Sending { submitted: 1 });
     }

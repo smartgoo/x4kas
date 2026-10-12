@@ -18,9 +18,9 @@ use egui_extras::Column;
 
 use super::theme;
 use super::widgets::{
-    CARD_GAP, address, card, card_overhead, card_with_header, copy_value_of, danger_button, kv,
-    kv_grid, kv_with, modal_window, page_table, placeholder, primary_button, table_header,
-    table_row_height, transaction_id, weighted_columns,
+    CARD_GAP, address, address_bare, card, card_overhead, card_with_header, copy_value_of,
+    danger_button, kv, kv_grid, kv_with, modal_window, page_table, placeholder, primary_button,
+    table_header, table_row_height, transaction_id, weighted_columns,
 };
 use x4kas_core::app::{ActiveConnection, App};
 use x4kas_core::controller::{CommandSender, UiCommand};
@@ -32,7 +32,7 @@ use x4kas_core::wallet::{
     AccountView, Chain, CoinControl, CreateWallet, GAP_LIMIT, HistoryKind, KeyView, LabelKind,
     MAX_FEE_RATE, Outpoint, PaymentUri, PrivacyReport, PskbDone, PskbSummary, QrMatrix, Secret,
     SendDraft, SendPreview, SendStatus, SendTarget, SendWarning, SyncView, UtxoRow, UtxoState,
-    WalletCommand, WalletsState, address_groups, zeroize_string,
+    WalletCommand, WalletsState, address_groups, password_problem, zeroize_string,
 };
 use x4kas_core::watch::validate_address;
 
@@ -41,6 +41,10 @@ const SIDEBAR_WIDTH: f32 = 300.0;
 const RESOLVER_PRIVACY: &str = "Connected through the public resolver: a public node someone else \
      runs sees every address of your open wallets and can link them to each other and to your IP \
      address. Connect to your own node (started with --utxoindex) for privacy.";
+/// Why an unencrypted connection to another machine is a risk for a wallet.
+const UNENCRYPTED_NODE: &str = "Connected to a node on another machine without encryption \
+     (ws://): anyone on the network path sees your wallets' addresses and can answer in the \
+     node's place, showing false balances and history. Use wss:// or a node on this machine.";
 /// The side of the receive card's QR code, in points.
 const QR_SIZE: f32 = 176.0;
 const HISTORY_PAGE: u64 = 50;
@@ -941,17 +945,21 @@ impl WalletTab {
         }
     }
 
-    /// While wallets are open on the public resolver: it hands their addresses to a
-    /// node run by someone else.
+    /// While wallets are open on the public resolver (it hands their addresses to a node
+    /// run by someone else) or on an unencrypted connection to another machine.
     fn privacy_note(&mut self, ui: &mut Ui, app: &App) {
-        if self.privacy_dismissed
-            || app.connection != ActiveConnection::Resolver
-            || !app.wallets.open.keys().any(|f| self.is_shown(app, f))
-        {
+        let note = match &app.connection {
+            ActiveConnection::Resolver => RESOLVER_PRIVACY,
+            ActiveConnection::Url(url) if x4kas_core::config::unencrypted_remote(url) => {
+                UNENCRYPTED_NODE
+            }
+            _ => return,
+        };
+        if self.privacy_dismissed || !app.wallets.open.keys().any(|f| self.is_shown(app, f)) {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("⚠ {RESOLVER_PRIVACY}")).color(theme::WARN));
+            ui.label(RichText::new(format!("⚠ {note}")).color(theme::WARN));
             if ui
                 .small_button("×")
                 .on_hover_text("Hide until the next launch")
@@ -2957,14 +2965,17 @@ impl WalletTab {
                     password_field(ui, old, "current password");
                     password_field(ui, new, "new password");
                     password_field(ui, again, "new password again");
+                    let weak = password_problem(&new.0);
                     let differ = !again.is_empty() && new.0 != again.0;
-                    if differ {
+                    if let Some(p) = weak.as_deref().filter(|_| !new.is_empty()) {
+                        ui.label(RichText::new(p).color(theme::ERROR));
+                    } else if differ {
                         ui.label(RichText::new("The new passwords differ").color(theme::ERROR));
                     }
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(
-                                !old.is_empty() && !new.is_empty() && new.0 == again.0,
+                                !old.is_empty() && weak.is_none() && new.0 == again.0,
                                 primary_button("Change"),
                             )
                             .clicked()
@@ -3099,7 +3110,7 @@ impl WalletTab {
                             txid: txid.clone(),
                             fee_rate: r,
                             secrets: None,
-                            expected_fees: None,
+                            expected: None,
                         },
                     );
                 }
@@ -3126,11 +3137,33 @@ impl WalletTab {
                         }
                         Some(s) if s.busy => placeholder(ui, "Working…"),
                         Some(s) => {
-                            if let Some((old, new)) = s.fees {
+                            if let Some(q) = &s.quote {
                                 kv_grid(ui, "speed_up_fees", |ui| {
-                                    kv(ui, "Fees now", kas_usd(app, old));
-                                    kv(ui, "Fees after", kas_usd(app, new));
+                                    for (a, v) in &q.payments {
+                                        kv_with(ui, "Pays", |ui| {
+                                            address_bare(ui, a);
+                                            ui.label(format!("{} KAS", kas(*v)));
+                                        });
+                                    }
+                                    if q.payments.is_empty() {
+                                        kv(ui, "Pays", "this account's change address");
+                                    }
+                                    kv(ui, "Fees now", kas_usd(app, q.old_fees));
+                                    kv(ui, "Fees after", kas_usd(app, q.new_fees));
                                 });
+                                if !q.payments.is_empty() {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "The replacement pays exactly these, as the original \
+                                             did: check every group.",
+                                        )
+                                        .color(theme::LABEL),
+                                    );
+                                    for (a, _) in &q.payments {
+                                        address_in_groups(ui, a);
+                                    }
+                                }
                             }
                             if let Some(e) = &s.error {
                                 ui.label(RichText::new(e).color(theme::ERROR));
@@ -3145,13 +3178,12 @@ impl WalletTab {
                             password_field(ui, passphrase, "BIP39 passphrase");
                         }
                         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        // The fees on show are this rate's: they're what gets signed.
-                        let shown_fees = state
+                        // The quote on show is this rate's: it's what gets signed.
+                        let shown = state
                             .as_ref()
                             .filter(|s| !s.busy && s.error.is_none() && Some(s.fee_rate) == parsed)
-                            .and_then(|s| s.fees)
-                            .map(|(_, new)| new);
-                        let ready = shown_fees.is_some()
+                            .and_then(|s| s.quote.clone());
+                        let ready = shown.is_some()
                             && parsed.is_some()
                             && *estimated == parsed
                             && !password.is_empty();
@@ -3173,7 +3205,7 @@ impl WalletTab {
                                             password.take(),
                                             needs_passphrase.then(|| passphrase.take()),
                                         )),
-                                        expected_fees: shown_fees,
+                                        expected: shown.clone(),
                                     },
                                 );
                             }
@@ -3297,14 +3329,34 @@ impl WalletTab {
                         kv(ui, "From", format!("{account} ({file})"));
                         // The outputs as generated: what gets signed.
                         let max = matches!(draft.target, SendTarget::Max(_));
+                        // No label chips here: whose address it is comes from the
+                        // wallet's derived addresses, never from a label file.
                         for (a, v) in preview.iter().flat_map(|p| &p.payments) {
                             kv_with(ui, "To", |ui| {
-                                address(ui, a);
+                                address_bare(ui, a);
                                 ui.label(format!(
                                     "{} KAS{}",
                                     kas(*v),
                                     if max { " (max)" } else { "" }
                                 ));
+                                let own =
+                                    preview.iter().flat_map(|p| &p.warnings).find_map(
+                                        |w| match w {
+                                            SendWarning::OwnAddress {
+                                                address, account, ..
+                                            } if address == a => Some(account.as_str()),
+                                            _ => None,
+                                        },
+                                    );
+                                match own {
+                                    Some(acc) => ui.label(
+                                        RichText::new(format!("this wallet: {acc}"))
+                                            .color(theme::OK),
+                                    ),
+                                    None => ui.label(
+                                        RichText::new("not this wallet's").color(theme::WARN),
+                                    ),
+                                };
                             });
                         }
                         if matches!(draft.target, SendTarget::Consolidate) {
@@ -3730,7 +3782,10 @@ impl WalletTab {
                 );
                 password_field(ui, &mut w.password, "password");
                 password_field(ui, &mut w.password_again, "again");
-                if !w.password_again.is_empty() && w.password.0 != w.password_again.0 {
+                let weak = password_problem(&w.password.0);
+                if let Some(p) = weak.as_deref().filter(|_| !w.password.is_empty()) {
+                    ui.label(RichText::new(p).color(theme::ERROR));
+                } else if !w.password_again.is_empty() && w.password.0 != w.password_again.0 {
                     ui.label(RichText::new("The passwords differ").color(theme::ERROR));
                 }
                 ui.horizontal(|ui| {
@@ -3807,8 +3862,9 @@ impl WalletTab {
                     .ok()
                     .filter(|n| (1..=100).contains(n));
                 ui.horizontal(|ui| {
-                    let ok =
-                        !w.password.is_empty() && w.password.0 == w.password_again.0 && n.is_some();
+                    let ok = password_problem(&w.password.0).is_none()
+                        && w.password.0 == w.password_again.0
+                        && n.is_some();
                     if ui
                         .add_enabled(ok, primary_button("Create wallet"))
                         .clicked()
@@ -3976,7 +4032,8 @@ fn pskb_summary(ui: &mut Ui, app: &App, s: &PskbSummary) {
                     if o.address.starts_with('(') {
                         ui.label(RichText::new(&o.address).color(theme::WARN));
                     } else {
-                        address(ui, &o.address);
+                        // No label chip: ownership is `o.own`, derived, never a label's.
+                        address_bare(ui, &o.address);
                     }
                     let amount = kas_usd(app, o.amount);
                     if o.own {

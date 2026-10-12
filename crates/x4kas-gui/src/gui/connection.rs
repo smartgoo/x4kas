@@ -103,6 +103,14 @@ impl ConnectionWindow {
                     && !self.form.url.trim().is_empty()
                 {
                     ui.label(RichText::new(problem).color(theme::ERROR));
+                } else if config::unencrypted_remote(&self.form.url) {
+                    ui.label(
+                        RichText::new(
+                            "⚠ ws:// to another machine isn't encrypted: anyone on the way sees \
+                             what the app asks and can answer in the node's place. Prefer wss://.",
+                        )
+                        .color(theme::WARN),
+                    );
                 }
             }
             ConnectionKind::Resolver => {

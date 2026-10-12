@@ -108,6 +108,14 @@ pub enum Command {
     },
     /// HD wallets: create, accounts, addresses, UTXOs, send
     Wallet {
+        /// Read the wallet password from this file instead of asking for it (its first
+        /// line). A regular file must be private to you (mode 0600); `/dev/fd/3` reads it
+        /// from a descriptor, e.g. `3< <(pass show kaspa)`.
+        #[arg(long, global = true, value_name = "PATH")]
+        password_file: Option<std::path::PathBuf>,
+        /// Read the BIP39 passphrase from this file, as --password-file.
+        #[arg(long, global = true, value_name = "PATH")]
+        passphrase_file: Option<std::path::PathBuf>,
         #[command(subcommand)]
         cmd: WalletCommand,
     },
@@ -121,6 +129,8 @@ pub enum Command {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    // Before any file is written: the data directory is the user's alone.
+    let protect_problems = x4kas_core::config::protect_data_dir();
     // The wallet SDK keeps its folder in a global set without synchronization: before
     // the runtime starts any thread.
     if matches!(args.command, Command::Wallet { .. }) {
@@ -129,12 +139,15 @@ fn main() -> Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(run(args))
+        .block_on(run(args, protect_problems))
 }
 
-async fn run(args: Args) -> Result<()> {
+async fn run(args: Args, protect_problems: Vec<String>) -> Result<()> {
     // To stderr, never stdout (the command's output); kept until `main` returns.
     let _logs = init_logging(&args);
+    for p in protect_problems {
+        tracing::warn!("data directory permissions: {p}");
+    }
     let url = args.url.as_deref();
     let timeout = Duration::from_secs(args.timeout);
     match args.command {
@@ -146,7 +159,17 @@ async fn run(args: Args) -> Result<()> {
         Command::Labels { cmd } => labels::run(cmd).await,
         Command::Logs { cmd } => logs::run(cmd).await,
         Command::Query { cmd } => query::run(url, &args.network, cmd).await,
-        Command::Wallet { cmd } => wallet::run(url, &args.network, cmd).await,
+        Command::Wallet {
+            password_file,
+            passphrase_file,
+            cmd,
+        } => {
+            let files = wallet::SecretFiles {
+                password: password_file,
+                passphrase: passphrase_file,
+            };
+            wallet::run(url, &args.network, cmd, files).await
+        }
     }
 }
 
@@ -241,6 +264,7 @@ mod tests {
                     yes,
                     ..
                 }),
+            ..
         } = args.command
         else {
             panic!("not a send");
@@ -262,9 +286,16 @@ mod tests {
         let args = parse(&["wallet", "utxo", "freeze", "ab:0", "cd:1"]).unwrap();
         assert!(matches!(
             args.command,
-            Command::Wallet { cmd: WalletCommand::Utxo { cmd: UtxoCommand::Freeze { ref outpoints, .. } } } if outpoints.len() == 2
+            Command::Wallet { cmd: WalletCommand::Utxo { cmd: UtxoCommand::Freeze { ref outpoints, .. } }, .. } if outpoints.len() == 2
         ));
         assert!(parse(&["wallet", "utxo", "freeze"]).is_err());
+        // The secret files are the wallet group's, before or after the subcommand.
+        let args = parse(&["wallet", "balance", "--password-file", "/dev/fd/3"]).unwrap();
+        assert!(matches!(
+            args.command,
+            Command::Wallet { password_file: Some(ref p), .. } if p.as_os_str() == "/dev/fd/3"
+        ));
+        assert!(parse(&["wallet", "--passphrase-file", "p", "balance"]).is_ok());
         assert!(
             parse(&["wallet", "create", "t", "--discover"]).is_err(),
             "--discover needs --import"

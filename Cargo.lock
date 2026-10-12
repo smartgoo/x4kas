@@ -9242,6 +9242,7 @@ dependencies = [
  "anyhow",
  "async-channel 2.5.0",
  "bincode",
+ "borsh",
  "dirs",
  "fjall",
  "futures",

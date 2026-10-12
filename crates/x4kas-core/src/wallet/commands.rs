@@ -197,8 +197,8 @@ pub enum WalletCommand {
         txid: String,
         fee_rate: f64,
         secrets: Option<(Secret, Option<Secret>)>,
-        /// The new fee the user was shown, when signing.
-        expected_fees: Option<u64>,
+        /// The replacement the user was shown (fees and payments), when signing.
+        expected: Option<SpeedUpQuote>,
     },
 }
 
@@ -913,7 +913,7 @@ pub async fn run(
             txid,
             fee_rate,
             secrets,
-            expected_fees,
+            expected,
         } => {
             let submit = secrets.is_some();
             {
@@ -928,20 +928,20 @@ pub async fn run(
                 s.busy = true;
                 s.error = None;
                 if !submit {
-                    // The fees shown are always the rate's being worked out.
-                    s.fees = None;
+                    // The quote shown is always the rate's being worked out.
+                    s.quote = None;
                 }
                 a.mark_dirty();
             }
             let result = reg
-                .speed_up(&file, &account, &txid, fee_rate, secrets, expected_fees)
+                .speed_up(&file, &account, &txid, fee_rate, secrets, expected)
                 .await;
             let mut a = app.write().await;
             if let Some(s) = a.wallets.speed_up.as_mut().filter(|s| s.txid == txid) {
                 s.busy = false;
                 match result {
-                    Ok((old, new, replaced)) => {
-                        s.fees = Some((old, new));
+                    Ok((quote, replaced)) => {
+                        s.quote = Some(quote);
                         s.replaced_by = replaced;
                     }
                     Err(e) => {

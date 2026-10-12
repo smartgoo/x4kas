@@ -254,10 +254,11 @@ impl Watchlists {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, toml::to_string_pretty(self)?)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        crate::config::replace_file(
+            path,
+            &path.with_extension("toml.tmp"),
+            toml::to_string_pretty(self)?.as_bytes(),
+        )
     }
 
     /// Load the file, apply `edit`, save it and return the result, so a change made by
@@ -272,8 +273,7 @@ impl Watchlists {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let lock = std::fs::File::create(path.with_extension("toml.lock"))?;
-        lock.lock()?;
+        let _lock = crate::config::lock_exclusive(&path.with_extension("toml.lock"))?;
         let mut lists = Self::load_from(path)?;
         lists.ensure_default();
         edit(&mut lists).map_err(anyhow::Error::msg)?;

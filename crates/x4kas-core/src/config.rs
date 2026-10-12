@@ -10,6 +10,69 @@ pub fn data_dir() -> PathBuf {
         .join(".x4kas")
 }
 
+/// Keep the data directory to its owner: everything it holds (wallet files, their
+/// unencrypted history and labels, exports with xpubs, logs, API keys) is otherwise
+/// readable by every account on the machine. Sets the process's umask so whatever is
+/// created from now on (by the app, fjall or the wallet SDK) is the owner's alone,
+/// creates `~/.x4kas` as 0700 and takes group and other access off what is already
+/// there (not following symlinks). Call first thing in `main`, before any thread or
+/// file. Returns what couldn't be done, for the log once it is up.
+pub fn protect_data_dir() -> Vec<String> {
+    #[cfg(unix)]
+    {
+        // SAFETY: umask only swaps the process's file mode mask.
+        unsafe { libc::umask(0o077) };
+        restrict_tree(&data_dir())
+    }
+    #[cfg(not(unix))]
+    {
+        Vec::new()
+    }
+}
+
+/// Create `dir` as 0700 if missing, and take group and other access off it and
+/// everything under it, symlinks left alone (never followed). Returns what failed.
+#[cfg(unix)]
+fn restrict_tree(dir: &Path) -> Vec<String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let mut problems = Vec::new();
+    if let Err(e) = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+    {
+        problems.push(format!("create {}: {e}", dir.display()));
+        return problems;
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                problems.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o077 != 0
+            && let Err(e) =
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode & 0o700))
+        {
+            problems.push(format!("restrict {}: {e}", path.display()));
+        }
+        if meta.is_dir() {
+            match std::fs::read_dir(&path) {
+                Ok(entries) => stack.extend(entries.flatten().map(|e| e.path())),
+                Err(e) => problems.push(format!("{}: {e}", path.display())),
+            }
+        }
+    }
+    problems
+}
+
 /// The folder of the data directory the user's exports go into (`index::export`), which
 /// a reset keeps, as it keeps the logs (`logging::LOGS_DIR`).
 pub const EXPORTS_DIR: &str = "exports";
@@ -153,6 +216,28 @@ pub fn validate_url(url: &str) -> Result<(), String> {
         return Err(format!("\"{port}\" is not a valid port"));
     }
     Ok(())
+}
+
+/// Whether `url` reaches a node on another machine without encryption (`ws://` to a
+/// host that isn't this one): anyone on the way can read the wallet's addresses and
+/// answer in the node's place.
+pub fn unencrypted_remote(url: &str) -> bool {
+    let Some(rest) = url.trim().strip_prefix("ws://") else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if let Some(v6) = host_port.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        host_port.rsplit_once(':').map_or(host_port, |(h, _)| h)
+    };
+    let host = host.to_ascii_lowercase();
+    let loopback = host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    !loopback
 }
 
 impl ConnectionSettings {
@@ -410,10 +495,64 @@ pub type SettingsWarning = (&'static str, String);
 /// Write `text` to a temporary file beside `path` and rename it over `path`, so a reader
 /// never sees the file half written.
 fn write_replacing(path: &Path, text: &str) -> Result<()> {
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)?;
+    replace_file(path, &path.with_extension("toml.tmp"), text.as_bytes())
+}
+
+/// Write `bytes` to `tmp` and rename it over `path`. The temporary file is created
+/// afresh (whatever had its name, a symlink included, is removed first, never written
+/// through), so another process can't have it written somewhere else.
+pub(crate) fn replace_file(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    match std::fs::remove_file(tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(tmp, path)?;
     Ok(())
+}
+
+/// How long a settings save waits for another process's lock before giving up.
+pub(crate) const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Open (creating) a lock file without truncating it or following a symlink at `path`,
+/// so a link planted there can't make the open clobber another file.
+pub(crate) fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+/// Take an exclusive lock on the lock file at `path`, waiting at most `LOCK_WAIT` for
+/// another process to let it go: a lock held forever must fail a save, never hang it.
+pub(crate) fn lock_exclusive(path: &Path) -> Result<std::fs::File> {
+    let lock = open_lock_file(path)?;
+    let deadline = std::time::Instant::now() + LOCK_WAIT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+                "{} is held by another process: try again once it lets go",
+                path.display()
+            ),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
 }
 
 /// Rewrite the settings file at `path`: `edit` gets its text (empty when there is none)
@@ -427,8 +566,7 @@ pub(crate) fn update_toml_file<T>(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let lock = std::fs::File::create(path.with_extension("toml.lock"))?;
-    lock.lock()?;
+    let _lock = lock_exclusive(&path.with_extension("toml.lock"))?;
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -576,6 +714,58 @@ impl IndexSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_data_dir_is_made_private_without_following_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside.txt");
+        std::fs::write(&outside, "x").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let dir = root.path().join("data");
+        std::fs::create_dir_all(dir.join("wallets")).unwrap();
+        std::fs::set_permissions(dir.join("wallets"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let wallet = dir.join("wallets/w.wallet");
+        std::fs::write(&wallet, "x").unwrap();
+        std::fs::set_permissions(&wallet, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+        assert!(restrict_tree(&dir).is_empty());
+        assert_eq!(mode(&dir.join("wallets")), 0o700);
+        assert_eq!(mode(&wallet), 0o600);
+        // The link's target, outside the directory, is left as it was.
+        assert_eq!(mode(&outside), 0o644);
+        // A directory that doesn't exist yet is created private.
+        let fresh = root.path().join("fresh");
+        assert!(restrict_tree(&fresh).is_empty());
+        assert_eq!(mode(&fresh), 0o700);
+    }
+
+    #[test]
+    fn a_lock_held_elsewhere_fails_a_save_instead_of_hanging_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.toml");
+        let held = lock_exclusive(&path.with_extension("toml.lock")).unwrap();
+        let started = std::time::Instant::now();
+        let saved = update_toml_file(&path, |_| Ok(((), String::new())));
+        assert!(saved.is_err());
+        assert!(started.elapsed() >= LOCK_WAIT);
+        drop(held);
+        assert!(update_toml_file(&path, |_| Ok(((), "a = 1".to_string()))).is_ok());
+    }
+
+    #[test]
+    fn ws_to_another_machine_is_unencrypted_remote() {
+        assert!(unencrypted_remote("ws://148.113.225.217:17110"));
+        assert!(unencrypted_remote("ws://node.example.com"));
+        assert!(!unencrypted_remote("ws://127.0.0.1:17110"));
+        assert!(!unencrypted_remote("ws://127.8.0.1"));
+        assert!(!unencrypted_remote("ws://localhost:17110"));
+        assert!(!unencrypted_remote("ws://[::1]:17110"));
+        assert!(!unencrypted_remote("wss://node.example.com"));
+    }
 
     #[test]
     fn clear_dir_keeps_only_the_exports() {

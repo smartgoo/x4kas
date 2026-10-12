@@ -42,9 +42,9 @@ use tokio::task::JoinHandle;
 use workflow_core::channel::MultiplexerChannel;
 
 use super::coins::{CoinFile, FrozenWatch};
-use super::meta::{LabelKind, WalletMeta};
+use super::meta::{LabelKind, WalletMeta, seal_key};
 use super::privacy::{OutputFacts, PrivacyReport, change_exposure};
-use super::receive::unused_tail;
+use super::receive::{GAP_LIMIT, unused_tail};
 use super::state::PskbDone;
 use super::state::*;
 use crate::app::App;
@@ -63,6 +63,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// addresses the (offline) signing wallet never derived itself.
 const PSKB_SIGN_DEPTH: u32 = 1_000;
 
+/// The highest address index a wallet file may give an account's chain. The indexes
+/// sit in the file's plain header, outside its encryption: one set absurdly high would
+/// make the SDK derive millions of addresses on open (a hang), or send change where a
+/// restore from the words never looks. No real wallet comes near it.
+pub const MAX_ADDRESS_INDEX: u32 = 100_000;
+
 /// The folder of the wallet files.
 pub fn storage_dir() -> PathBuf {
     crate::config::data_dir().join(super::WALLETS_DIR)
@@ -78,6 +84,35 @@ pub fn init_storage() -> Result<()> {
     unsafe { kaspa_wallet_core::storage::local::set_default_storage_folder(folder) }
         .map_err(|e| anyhow!("{e}"))?;
     Ok(())
+}
+
+/// The fewest characters a new wallet password may have. The SDK derives the file's key
+/// with Argon2 at its default cost and a salt made from the password itself (no salt of
+/// the file's own), so a copied wallet file is only as safe as its password is long.
+pub const MIN_PASSWORD_CHARS: usize = 10;
+
+/// What is wrong with a new wallet password, if anything.
+pub fn password_problem(password: &str) -> Option<String> {
+    let chars: Vec<char> = password.chars().collect();
+    if chars.len() < MIN_PASSWORD_CHARS {
+        return Some(format!(
+            "The password needs at least {MIN_PASSWORD_CHARS} characters"
+        ));
+    }
+    let distinct: HashSet<char> = chars.iter().copied().collect();
+    if distinct.len() < 4 {
+        return Some("The password repeats too few characters to be safe".to_string());
+    }
+    None
+}
+
+fn check_new_password(secret: &Secret) -> Result<()> {
+    let text = std::str::from_utf8(secret.as_ref())
+        .map_err(|_| anyhow!("the password isn't valid text"))?;
+    match password_problem(text) {
+        Some(p) => bail!("{p}"),
+        None => Ok(()),
+    }
 }
 
 /// A file name for a new wallet from its title: lowercase letters, digits and dashes.
@@ -253,6 +288,9 @@ struct Handle {
     /// Per account, the frozen outpoints a synced node's UTXO lists lacked: one missing
     /// long enough is spent, and its freeze mark goes (`FrozenWatch::observe`).
     unseen_frozen: StdMutex<HashMap<String, FrozenWatch>>,
+    /// The key sealing the meta file's `paid` addresses (`meta::seal_key`), from the
+    /// password the wallet was opened with.
+    seal: StdMutex<Secret>,
 }
 
 /// What an account's transaction records say about addresses: the account's own that
@@ -482,6 +520,80 @@ pub struct WalletRegistry {
     index: StdMutex<Option<std::sync::Weak<IndexStore>>>,
 }
 
+/// Refuse a wallet file whose accounts' address indexes (unencrypted) are past
+/// `MAX_ADDRESS_INDEX`.
+async fn check_address_indexes(wallet: &Arc<Wallet>) -> Result<()> {
+    let store = wallet.store().as_account_store().map_err(err)?;
+    let mut accounts = store.iter(None).await.map_err(err)?;
+    while let Some((account, meta)) = accounts.try_next().await.map_err(err)? {
+        let Some(indexes) = meta.and_then(|m| m.address_derivation_indexes()) else {
+            continue;
+        };
+        let highest = indexes.receive().max(indexes.change());
+        if highest > MAX_ADDRESS_INDEX {
+            bail!(
+                "the wallet file gives account {} an address index of {highest}, far past any \
+                 real use (the limit is {MAX_ADDRESS_INDEX}): the file may have been tampered \
+                 with. Not opening it; restore the wallet from its recovery words, or from \
+                 its `.wallet.bak` copy",
+                account.id
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The wallet's own record of an outgoing transaction of the account: the transaction
+/// and the fees it paid. A speed-up rebuilds from this, never from the node's copy.
+async fn own_outgoing(
+    handle: &Handle,
+    acc: &Arc<dyn Account>,
+    id: &kaspa_consensus_core::tx::TransactionId,
+) -> Result<(kaspa_consensus_core::tx::Transaction, u64)> {
+    let store = handle
+        .wallet
+        .store()
+        .as_transaction_record_store()
+        .map_err(err)?;
+    let record = store
+        .load_single(&Binding::Account(*acc.id()), &handle.network, id)
+        .await
+        .map_err(|_| anyhow!("the wallet has no record of sending this transaction"))?;
+    let (tx, fees) = match record.transaction_data() {
+        TransactionData::Outgoing {
+            transaction, fees, ..
+        }
+        | TransactionData::TransferOutgoing {
+            transaction, fees, ..
+        } => (transaction.clone(), *fees),
+        _ => bail!("only a transaction this account sent can be sped up"),
+    };
+    if tx.id() != *id {
+        bail!("the wallet's record of this transaction is damaged (its id doesn't match)");
+    }
+    Ok((tx, fees))
+}
+
+/// Whether the node's copy of a transaction spends and pays exactly what the wallet's
+/// record does.
+fn same_transaction(
+    node: &kaspa_rpc_core::RpcTransaction,
+    own: &kaspa_consensus_core::tx::Transaction,
+) -> bool {
+    node.inputs.len() == own.inputs.len()
+        && node.outputs.len() == own.outputs.len()
+        && node.payload == own.payload
+        && node.inputs.iter().zip(&own.inputs).all(|(n, o)| {
+            n.previous_outpoint.transaction_id == o.previous_outpoint.transaction_id
+                && n.previous_outpoint.index == o.previous_outpoint.index
+        })
+        && node
+            .outputs
+            .iter()
+            .zip(&own.outputs)
+            .all(|(n, o)| n.value == o.value && n.script_public_key == o.script_public_key)
+}
+
 fn err(e: impl std::fmt::Display) -> anyhow::Error {
     anyhow!("{e}")
 }
@@ -559,7 +671,8 @@ impl WalletRegistry {
             .into_iter()
             .map(|d| WalletFile {
                 file: d.filename.trim_end_matches(".wallet").to_string(),
-                title: d.title,
+                // The title is in the file's plain header, unauthenticated.
+                title: d.title.map(|t| crate::format::clean_text(&t, 64)),
             })
             .collect();
         files.sort_by(|a, b| {
@@ -589,13 +702,51 @@ impl WalletRegistry {
     fn lock_file(&self, file: &str) -> Result<std::fs::File> {
         std::fs::create_dir_all(&self.folder)?;
         let path = self.folder.join(format!("{file}.wallet.lock"));
-        let lock = std::fs::File::create(&path)?;
+        let lock = crate::config::open_lock_file(&path)?;
         match lock.try_lock() {
             Ok(()) => Ok(lock),
             Err(std::fs::TryLockError::WouldBlock) => {
                 bail!("the wallet `{file}` is open in another x4kas process")
             }
             Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    /// Copy the wallet file to `<file>.wallet.bak` once it reads whole. The SDK rewrites
+    /// the file in place (truncate, then write, no temporary file): a crash or a full disk
+    /// in between would leave a key's only encrypted copy cut short. Called after an open
+    /// and after every change to the file's keys or accounts; a copy that doesn't parse
+    /// as a whole wallet file (caught mid-write) never replaces the last good one.
+    fn backup_wallet_file(&self, file: &str) {
+        let from = self.folder.join(format!("{file}.wallet"));
+        let to = self.folder.join(format!("{file}.wallet.bak"));
+        let backed_up = std::fs::read(&from).map_err(anyhow::Error::from).and_then(|bytes| {
+            <kaspa_wallet_core::storage::local::WalletStorage as borsh::BorshDeserialize>::try_from_slice(&bytes)
+                .map_err(|e| anyhow!("the file doesn't read whole: {e}"))?;
+            crate::config::replace_file(&to, &self.folder.join(format!("{file}.wallet.bak.tmp")), &bytes)
+        });
+        if let Err(e) = backed_up {
+            tracing::warn!(file, "couldn't back up the wallet file: {e:#}");
+        }
+    }
+
+    /// An open's error, pointing to the backup copy when it differs from the file: the
+    /// file may have been cut short or tampered with since the copy was taken.
+    fn with_backup_hint(&self, file: &str, e: anyhow::Error) -> anyhow::Error {
+        let path = self.folder.join(format!("{file}.wallet"));
+        let bak = self.folder.join(format!("{file}.wallet.bak"));
+        match (std::fs::read(&path), std::fs::read(&bak)) {
+            (Ok(now), Ok(copy)) if now != copy => anyhow!(
+                "{e:#}. A copy of the file from its last good open is at {}: if the password \
+                 is right, close x4kas and copy it over {} to use it",
+                bak.display(),
+                path.display()
+            ),
+            (Err(_), Ok(_)) => anyhow!(
+                "{e:#}. A copy of the file from its last good open is at {}",
+                bak.display()
+            ),
+            _ => e,
         }
     }
 
@@ -609,6 +760,7 @@ impl WalletRegistry {
     /// Create a wallet file with a key from `args.mnemonic` and its HD accounts, and leave
     /// it open.
     pub async fn create(self: &Arc<Self>, args: CreateWallet) -> Result<String> {
+        check_new_password(&args.wallet_secret)?;
         let network = self.network()?;
         let base = file_name_for(&args.title);
         let existing: HashSet<String> = self.list().await?.into_iter().map(|f| f.file).collect();
@@ -657,7 +809,9 @@ impl WalletRegistry {
             }
         }
         tracing::info!(file, accounts = args.accounts.max(1), "wallet created");
-        self.register(&file, wallet, lock, network).await?;
+        self.backup_wallet_file(&file);
+        let seal = seal_key(&args.wallet_secret)?;
+        self.register(&file, wallet, lock, network, seal).await?;
         self.refresh_files().await;
         Ok(file)
     }
@@ -722,15 +876,40 @@ impl WalletRegistry {
         if source.extension().and_then(|e| e.to_str()) != Some("wallet") {
             bail!("{} isn't a .wallet file", source.display());
         }
-        let mut file = file_name_for(name);
-        let mut n = 2;
-        while self.folder.join(format!("{file}.wallet")).exists() {
-            file = format!("{}-{n}", file_name_for(name));
-            n += 1;
-        }
         std::fs::create_dir_all(&self.folder)?;
-        std::fs::copy(source, self.folder.join(format!("{file}.wallet")))
-            .with_context(|| format!("copy {}", source.display()))?;
+        let mut source_file =
+            std::fs::File::open(source).with_context(|| format!("open {}", source.display()))?;
+        let mut n = 1;
+        let (file, mut target) = loop {
+            let file = match n {
+                1 => file_name_for(name),
+                _ => format!("{}-{n}", file_name_for(name)),
+            };
+            n += 1;
+            // Under the name's lock, and only into a file that didn't exist: an import or
+            // create of the same name in another process never gets overwritten. Created
+            // afresh, so it takes the folder's private mode, not the source's.
+            let Ok(lock) = self.lock_file(&file) else {
+                continue;
+            };
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.folder.join(format!("{file}.wallet")))
+            {
+                Ok(target) => break (file, (target, lock)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let copied =
+            std::io::copy(&mut source_file, &mut target.0).and_then(|_| target.0.sync_all());
+        if let Err(e) = copied {
+            drop(target);
+            let _ = std::fs::remove_file(self.folder.join(format!("{file}.wallet")));
+            return Err(anyhow!("copy {}: {e}", source.display()));
+        }
+        drop(target);
         tracing::info!(file, "wallet file imported");
         self.refresh_files().await;
         Ok(file)
@@ -747,13 +926,21 @@ impl WalletRegistry {
         {
             let guard = wallet.guard();
             let guard = guard.lock().await;
-            wallet
+            if let Err(e) = wallet
                 .open(&secret, Some(file.to_string()), Default::default(), &guard)
                 .await
-                .map_err(|e| anyhow!("{e}"))?;
+            {
+                return Err(self.with_backup_hint(file, anyhow!("{e}")));
+            }
+        }
+        if let Err(e) = check_address_indexes(&wallet).await {
+            let _ = wallet.close().await;
+            return Err(e);
         }
         tracing::info!(file, "wallet opened");
-        self.register(file, wallet, lock, network).await
+        self.backup_wallet_file(file);
+        let seal = seal_key(&secret)?;
+        self.register(file, wallet, lock, network, seal).await
     }
 
     /// Track an open wallet: start it, connect it and follow its events.
@@ -763,6 +950,7 @@ impl WalletRegistry {
         wallet: Arc<Wallet>,
         lock: std::fs::File,
         network: NetworkId,
+        seal: Secret,
     ) -> Result<()> {
         let handle = Arc::new(Handle {
             wallet: wallet.clone(),
@@ -774,6 +962,7 @@ impl WalletRegistry {
             facts: Default::default(),
             binding: Default::default(),
             unseen_frozen: Default::default(),
+            seal: StdMutex::new(seal),
         });
         // Listen before anything starts, so no event is missed.
         let events = wallet.multiplexer().channel();
@@ -802,9 +991,75 @@ impl WalletRegistry {
             }
             return Err(e);
         }
+        self.seed_paid(file, &handle).await;
         self.app.write().await.wallets.selected = Some(file.to_string());
         self.refresh(file).await;
         Ok(())
+    }
+
+    /// Start the meta file's sealed `paid` addresses from the wallet's history, once:
+    /// the records already there are trusted this one time, any added later never.
+    async fn seed_paid(&self, file: &str, handle: &Handle) {
+        let path = WalletMeta::path(&self.folder, file);
+        match WalletMeta::load(&path) {
+            Ok(m) if m.paid_since.is_some() => return,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(file, "wallet meta file: {e:#}");
+                return;
+            }
+        }
+        let mut sent_to = HashSet::new();
+        for a in handle.wallet.active_accounts().collect() {
+            sent_to.extend(self.history_facts(handle, &a).await.sent_to);
+        }
+        let seal = handle.seal.lock().unwrap().clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            WalletMeta::update_file(&path, |m| {
+                if m.paid_since.is_none() {
+                    m.paid_since = Some(crate::format::now_ms());
+                    m.add_paid(&seal, sent_to.iter().map(String::as_str));
+                }
+            })
+        })
+        .await;
+        match saved {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::warn!(file, "wallet meta file: {e:#}"),
+            Err(e) => tracing::warn!(file, "wallet meta file: {e}"),
+        }
+    }
+
+    /// The addresses this wallet paid, by its sealed record (never by the SDK's
+    /// unauthenticated transaction files).
+    fn paid_addresses(&self, file: &str, handle: &Handle) -> HashSet<String> {
+        match WalletMeta::load(&WalletMeta::path(&self.folder, file)) {
+            Ok(m) => m.paid(&handle.seal.lock().unwrap()),
+            Err(e) => {
+                tracing::warn!(file, "wallet meta file: {e:#}");
+                HashSet::new()
+            }
+        }
+    }
+
+    /// Remember that the wallet paid `addresses`, sealed.
+    async fn remember_paid(&self, file: &str, handle: &Handle, addresses: Vec<String>) {
+        if addresses.is_empty() {
+            return;
+        }
+        let path = WalletMeta::path(&self.folder, file);
+        let seal = handle.seal.lock().unwrap().clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            WalletMeta::update_file(&path, |m| {
+                m.add_paid(&seal, addresses.iter().map(String::as_str));
+            })
+        })
+        .await;
+        match saved {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::warn!(file, "recording paid addresses: {e:#}"),
+            Err(e) => tracing::warn!(file, "recording paid addresses: {e}"),
+        }
     }
 
     /// Point a wallet at the node (or at none) and start it.
@@ -975,11 +1230,14 @@ impl WalletRegistry {
         drop(handle);
         self.refresh_files().await;
         self.refresh(file).await;
+        self.backup_wallet_file(file);
         Ok(())
     }
 
     pub async fn change_secret(&self, file: &str, old: Secret, new: Secret) -> Result<()> {
+        check_new_password(&new)?;
         let handle = self.handle(file)?;
+        let (old_seal, new_seal) = (seal_key(&old)?, seal_key(&new)?);
         handle
             .wallet
             .clone()
@@ -988,10 +1246,24 @@ impl WalletRegistry {
             .await
             .map_err(err)?;
         tracing::info!(file, "wallet password changed");
+        // The paid addresses' seals follow the password.
+        *handle.seal.lock().unwrap() = new_seal.clone();
+        let path = WalletMeta::path(&self.folder, file);
+        let resealed = tokio::task::spawn_blocking(move || {
+            WalletMeta::update_file(&path, |m| m.reseal(&old_seal, &new_seal))
+        })
+        .await;
+        match resealed {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::warn!(file, "resealing paid addresses: {e:#}"),
+            Err(e) => tracing::warn!(file, "resealing paid addresses: {e}"),
+        }
+        self.backup_wallet_file(file);
         Ok(())
     }
 
-    /// Move a closed wallet's file (and its coin and meta files) into `trash/` beside it.
+    /// Move a closed wallet's file (and its backup, coin and meta files and transaction
+    /// records) into `trash/` beside it.
     pub async fn delete(&self, file: &str) -> Result<()> {
         if self.is_open(file) {
             bail!("close the wallet first");
@@ -1002,8 +1274,11 @@ impl WalletRegistry {
         let stamp = crate::format::now_ms();
         for name in [
             format!("{file}.wallet"),
+            format!("{file}.wallet.bak"),
             format!("{file}.coins.toml"),
             format!("{file}.meta.toml"),
+            // The SDK's transaction records, one file per transaction, unencrypted.
+            format!("{file}.transactions"),
         ] {
             let from = self.folder.join(&name);
             if from.exists() {
@@ -1141,6 +1416,7 @@ impl WalletRegistry {
         drop(guard);
         tracing::info!(file, "key added");
         self.refresh(file).await;
+        self.backup_wallet_file(file);
         Ok(())
     }
 
@@ -1198,6 +1474,7 @@ impl WalletRegistry {
         drop(guard);
         tracing::info!(file, index, "account created");
         self.refresh(file).await;
+        self.backup_wallet_file(file);
         Ok(id.to_string())
     }
 
@@ -1231,6 +1508,7 @@ impl WalletRegistry {
         drop(guard);
         tracing::info!(file, "watch-only account imported");
         self.refresh(file).await;
+        self.backup_wallet_file(file);
         Ok(())
     }
 
@@ -1246,6 +1524,7 @@ impl WalletRegistry {
             .await
             .map_err(err)?;
         self.refresh(file).await;
+        self.backup_wallet_file(file);
         Ok(())
     }
 
@@ -1927,14 +2206,20 @@ impl WalletRegistry {
         // Submitted in a task of its own, holding the send lock: a request aborted at
         // shutdown never stops a batch halfway, and closing the wallet waits for it.
         let this = self.clone();
-        let file = file.to_string();
+        let file_name = file.to_string();
         let transactions = run.transactions;
-        tokio::spawn(async move {
+        let sent = tokio::spawn(async move {
             let _sending = sending;
-            this.submit(&file, &api, transactions, total, result).await
+            this.submit(&file_name, &api, transactions, total, result)
+                .await
         })
         .await
-        .map_err(|e| anyhow!("the send task failed: {e}"))?
+        .map_err(|e| anyhow!("the send task failed: {e}"))?;
+        if sent.as_ref().is_ok_and(|r| !r.txids.is_empty()) {
+            let paid = generated.payments.iter().map(|(a, _)| a.clone()).collect();
+            self.remember_paid(file, &handle, paid).await;
+        }
+        sent
     }
 
     /// Refuse a reviewed send that spends a UTXO frozen since the review (one the user
@@ -2131,29 +2416,37 @@ impl WalletRegistry {
         };
         let account_id = acc.id().to_string();
         // The wallet's own addresses, by the account that has them.
-        let own: HashMap<String, (String, String)> = {
+        let (own, change_gap): (HashMap<String, (String, String)>, u32) = {
             let app = self.app.read().await;
-            app.wallets
+            let change_gap = app
+                .wallets
                 .open
                 .get(file)
-                .map(|w| {
-                    w.accounts
-                        .iter()
-                        .flat_map(|a| {
-                            a.addresses
-                                .iter()
-                                .map(move |r| (r.address.clone(), (a.id.clone(), a.display_name())))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
+                .and_then(|w| w.account(&account_id))
+                .map_or(0, |a| a.change_gap);
+            (
+                app.wallets
+                    .open
+                    .get(file)
+                    .map(|w| {
+                        w.accounts
+                            .iter()
+                            .flat_map(|a| {
+                                a.addresses.iter().map(move |r| {
+                                    (r.address.clone(), (a.id.clone(), a.display_name()))
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                change_gap,
+            )
         };
-        let mut sent_to: HashSet<String> = HashSet::new();
-        if !destinations.is_empty() {
-            for a in handle.wallet.active_accounts().collect() {
-                sent_to.extend(self.history_facts(handle, &a).await.sent_to);
-            }
-        }
+        let sent_to = if destinations.is_empty() {
+            HashSet::new()
+        } else {
+            self.paid_addresses(file, handle)
+        };
         let mut seen = HashSet::new();
         for d in destinations {
             let Ok(address) = Address::try_from(d.trim()) else {
@@ -2195,6 +2488,9 @@ impl WalletRegistry {
             warnings.push(SendWarning::HighFee {
                 permille: (fees * 1000 / amount).min(u64::MAX as u128) as u64,
             });
+        }
+        if change_gap > GAP_LIMIT {
+            warnings.push(SendWarning::ChangeGap { gap: change_gap });
         }
         warnings
     }
@@ -2422,6 +2718,11 @@ impl WalletRegistry {
             view.receive_gap = unused_tail(
                 receive.clone().map(|a| a.index).max(),
                 receive.filter(|a| a.used).map(|a| a.index).max(),
+            );
+            let change = view.addresses.iter().filter(|a| a.chain == Chain::Change);
+            view.change_gap = unused_tail(
+                change.clone().map(|a| a.index).max(),
+                change.filter(|a| a.used).map(|a| a.index).max(),
             );
             // A freeze mark goes only once a synced node's lists lacked the outpoint for
             // a good while: a list taken mid-scan, mid-reconnect or from a node still
@@ -3047,6 +3348,15 @@ impl WalletRegistry {
                 "PSKB broadcast stopped: {e}"
             ),
         }
+        let paid = summary
+            .transactions
+            .iter()
+            .take(txids.len())
+            .flat_map(|t| &t.outputs)
+            .filter(|o| !o.own && !o.address.starts_with('('))
+            .map(|o| o.address.clone())
+            .collect();
+        self.remember_paid(file, &handle, paid).await;
         self.refresh(file).await;
         if txids.is_empty()
             && let Some(e) = error
@@ -3061,8 +3371,9 @@ impl WalletRegistry {
     /// Replace an outgoing transaction still in the mempool with one paying `fee_rate`:
     /// the same inputs and payments, the change smaller by the extra fee. Without
     /// `secrets` only the fees are worked out: `(old fees, new fees, txid)`, the txid set
-    /// once submitted. With them, `expected_fees` is the new fee the user was shown:
-    /// nothing is signed unless the replacement still pays exactly that. A transaction
+    /// once submitted, and the payments it keeps (shown to the user with the fees). With
+    /// them, `expected` is the quote the user was shown: nothing is signed unless the
+    /// replacement still pays exactly those fees and payments. A transaction
     /// whose outputs another mempool transaction spends (a batch's earlier one) isn't
     /// replaced, since the node would drop that one with it.
     pub async fn speed_up(
@@ -3072,12 +3383,12 @@ impl WalletRegistry {
         txid: &str,
         fee_rate: f64,
         secrets: Option<(Secret, Option<Secret>)>,
-        expected_fees: Option<u64>,
-    ) -> Result<(u64, u64, Option<String>)> {
+        expected: Option<SpeedUpQuote>,
+    ) -> Result<(SpeedUpQuote, Option<String>)> {
         if !fee_rate.is_finite() || !(1.0..=MAX_FEE_RATE).contains(&fee_rate) {
             bail!("the fee rate must be between 1 and {MAX_FEE_RATE} sompi/gram");
         }
-        if secrets.is_some() && expected_fees.is_none() {
+        if secrets.is_some() && expected.is_none() {
             bail!("work out the replacement's fees before signing it");
         }
         let (_, acc) = self.account(file, account)?;
@@ -3090,7 +3401,7 @@ impl WalletRegistry {
         let (file, account, txid) = (file.to_string(), account.to_string(), txid.to_string());
         tokio::spawn(async move {
             let _sending = sending;
-            this.speed_up_locked(&file, &account, &txid, fee_rate, secrets, expected_fees)
+            this.speed_up_locked(&file, &account, &txid, fee_rate, secrets, expected)
                 .await
         })
         .await
@@ -3098,6 +3409,12 @@ impl WalletRegistry {
     }
 
     /// `speed_up` with the account's send lock held.
+    ///
+    /// The replacement is built from the wallet's own record of the transaction, never
+    /// from the node's copy: a node could answer the mempool lookup with a transaction
+    /// spending the account's coins somewhere else, and the user would sign it. The
+    /// node's copy must match the record (inputs, outputs, payload), and its only say is
+    /// whether the transaction still waits in the mempool.
     async fn speed_up_locked(
         &self,
         file: &str,
@@ -3105,8 +3422,8 @@ impl WalletRegistry {
         txid: &str,
         fee_rate: f64,
         secrets: Option<(Secret, Option<Secret>)>,
-        expected_fees: Option<u64>,
-    ) -> Result<(u64, u64, Option<String>)> {
+        expected: Option<SpeedUpQuote>,
+    ) -> Result<(SpeedUpQuote, Option<String>)> {
         let (handle, acc) = self.account(file, account)?;
         if handle.wallet.try_rpc_api().is_none() || !handle.wallet.is_connected() {
             bail!("the wallet isn't connected to a node");
@@ -3114,10 +3431,16 @@ impl WalletRegistry {
         let api = handle.wallet.rpc_api();
         let id = kaspa_consensus_core::tx::TransactionId::from_str(txid.trim())
             .map_err(|e| anyhow!("{txid}: {e}"))?;
+        let (tx, old_fees) = own_outgoing(&handle, &acc, &id).await?;
         let entry = api.get_mempool_entry(id, false, false).await.map_err(|_| {
             anyhow!("the transaction isn't in the node's mempool (already accepted, or dropped)")
         })?;
-        let tx = entry.transaction;
+        if !same_transaction(&entry.transaction, &tx) {
+            bail!(
+                "the node's copy of the transaction differs from the wallet's record of it: \
+                 not replacing it (is the node trustworthy?)"
+            );
+        }
         let prefix = Prefix::from(handle.network);
         // Anything in the mempool spending this transaction's outputs goes with it.
         let output_addresses: Vec<Address> = tx
@@ -3203,6 +3526,10 @@ impl WalletRegistry {
                 payments.push(PaymentOutput::new(address, o.value));
             }
         }
+        let shown_payments: Vec<(String, u64)> = payments
+            .iter()
+            .map(|p| (p.address.to_string(), p.amount))
+            .collect();
         let destination = if payments.is_empty() {
             PaymentDestination::Change
         } else {
@@ -3250,21 +3577,31 @@ impl WalletRegistry {
             bail!("at this fee rate the replacement needs more than one transaction");
         };
         let new_fees = replacement.fees();
-        if new_fees <= entry.fee {
+        if new_fees <= old_fees {
             bail!(
                 "at {fee_rate} sompi/gram the fees ({}) aren't above the original's ({}): pick a higher rate",
                 crate::format::format_sompi_exact(new_fees as i64),
-                crate::format::format_sompi_exact(entry.fee as i64)
+                crate::format::format_sompi_exact(old_fees as i64)
             );
         }
+        let quote = SpeedUpQuote {
+            old_fees,
+            new_fees,
+            payments: shown_payments,
+        };
         if secrets.is_none() {
-            return Ok((entry.fee, new_fees, None));
+            return Ok((quote, None));
         }
-        if expected_fees != Some(new_fees) {
-            bail!(
+        match &expected {
+            Some(e) if e.new_fees != quote.new_fees => bail!(
                 "the replacement's fees changed since they were shown ({} KAS now); review them again",
                 crate::format::format_sompi_exact(new_fees as i64)
-            );
+            ),
+            Some(e) if e.payments != quote.payments => {
+                bail!("the replacement's payments changed since they were shown; review them again")
+            }
+            Some(_) => {}
+            None => bail!("work out the replacement's fees before signing it"),
         }
         replacement.try_sign().map_err(err)?;
         let response = api
@@ -3278,11 +3615,7 @@ impl WalletRegistry {
             tracing::debug!("rescan after a replacement: {e}");
         }
         self.refresh(file).await;
-        Ok((
-            entry.fee,
-            new_fees,
-            Some(response.transaction_id.to_string()),
-        ))
+        Ok((quote, Some(response.transaction_id.to_string())))
     }
 
     // ---- privacy ----
@@ -3520,6 +3853,7 @@ fn account_view(acc: &Arc<dyn Account>) -> AccountView {
         utxos: Vec::new(),
         utxos_truncated: false,
         receive_gap: 0,
+        change_gap: 0,
     }
 }
 
@@ -3609,6 +3943,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_new_password_must_be_long_and_varied() {
+        assert!(password_problem("").is_some());
+        assert!(password_problem("short1!").is_some());
+        assert!(password_problem("aaaaaaaaaaaaaaa").is_some());
+        assert!(password_problem("abababababab").is_some());
+        assert!(password_problem("correct horse").is_none());
+        // Counted in characters, not bytes.
+        assert!(password_problem("ééééééééé").is_some());
+    }
+
+    #[test]
     fn file_names() {
         assert_eq!(file_name_for("My Savings!"), "my-savings");
         assert_eq!(file_name_for("  "), "wallet");
@@ -3689,6 +4034,9 @@ mod tests {
         .to_string()
     }
 
+    const PW: &str = "correct horse battery";
+    const PW2: &str = "staple horse battery";
+
     #[tokio::test(flavor = "multi_thread")]
     async fn create_derive_reopen() {
         let folder = test_folder();
@@ -3697,7 +4045,7 @@ mod tests {
         let file = reg
             .create(CreateWallet {
                 title: "Test Wallet".into(),
-                wallet_secret: Secret::from("pw"),
+                wallet_secret: Secret::from(PW),
                 mnemonic: Secret::from(PHRASE.to_uppercase()),
                 passphrase: None,
                 accounts: 2,
@@ -3740,7 +4088,7 @@ mod tests {
                 .is_err()
         );
         let revealed = reg
-            .recovery_secret(&file, &key, Secret::from("pw"), None, 1)
+            .recovery_secret(&file, &key, Secret::from(PW), None, 1)
             .await
             .unwrap();
         assert!(revealed.is_mnemonic());
@@ -3753,7 +4101,7 @@ mod tests {
         let id0 = reg.account_by_index(&file, 0).unwrap();
         let addr0 = reference_address(0, 0, 0);
         let sig = reg
-            .sign_message(&file, &id0, &addr0, "hello", Secret::from("pw"), None)
+            .sign_message(&file, &id0, &addr0, "hello", Secret::from(PW), None)
             .await
             .unwrap();
         assert!(super::super::message::verify(&addr0, "hello", &sig).unwrap());
@@ -3763,7 +4111,7 @@ mod tests {
                 &id0,
                 &reference_address(1, 0, 0),
                 "x",
-                Secret::from("pw"),
+                Secret::from(PW),
                 None
             )
             .await
@@ -3812,7 +4160,7 @@ mod tests {
         let key = view.keys[0].id.clone();
         reg.create_account(
             &file,
-            Secret::from("pw"),
+            Secret::from(PW),
             &key,
             None,
             Some("Savings".into()),
@@ -3839,7 +4187,7 @@ mod tests {
         assert!(app.read().await.wallets.open.is_empty());
         assert!(reg.open(&file, Secret::from("wrong")).await.is_err());
         assert!(!reg.is_open(&file));
-        reg.open(&file, Secret::from("pw")).await.unwrap();
+        reg.open(&file, Secret::from(PW)).await.unwrap();
         let view = app.read().await.wallets.open.get(&file).cloned().unwrap();
         assert_eq!(view.accounts.len(), 3);
         // The derivation indices were kept.
@@ -3854,7 +4202,7 @@ mod tests {
 
         // A watch-only account from the first account's xpub derives the same addresses.
         let xpub = view.account(&id0).unwrap().xpub[0].clone();
-        reg.import_xpub(&file, Secret::from("pw"), Some("Watch".into()), xpub)
+        reg.import_xpub(&file, Secret::from(PW), Some("Watch".into()), xpub)
             .await
             .unwrap();
         let view = app.read().await.wallets.open.get(&file).cloned().unwrap();
@@ -3874,9 +4222,54 @@ mod tests {
             .unwrap();
         assert!(reg.frozen(&file, &id0).unwrap().contains(&o));
 
+        // The wallet file has a copy, taken once it read whole.
+        assert!(folder.join("test-wallet.wallet.bak").exists());
+
+        // Paid addresses count only when sealed with the wallet's password: a forged
+        // entry in the meta file doesn't silence the "never sent to it" warning.
+        let handle = reg.handle(&file).unwrap();
+        let meta_path = WalletMeta::path(&folder, &file);
+        assert!(WalletMeta::load(&meta_path).unwrap().paid_since.is_some());
+        let paid = reference_address(5, 0, 0);
+        reg.remember_paid(&file, &handle, vec![paid.clone()]).await;
+        WalletMeta::update_file(&meta_path, |m| {
+            m.paid.insert("kaspa:forged".into(), "00".repeat(32));
+        })
+        .unwrap();
+        let known = reg.paid_addresses(&file, &handle);
+        assert!(known.contains(&paid) && !known.contains("kaspa:forged"));
+
+        // A weak new password is refused; a password change keeps the seals.
+        assert!(
+            reg.change_secret(&file, Secret::from(PW), Secret::from("short"))
+                .await
+                .is_err()
+        );
+        reg.change_secret(&file, Secret::from(PW), Secret::from(PW2))
+            .await
+            .unwrap();
+        assert!(reg.paid_addresses(&file, &handle).contains(&paid));
+        drop(handle);
+
+        // A wallet file whose (unencrypted) address index was pushed absurdly high is
+        // refused before the SDK derives that far.
         reg.close_all().await;
+        let path = folder.join("test-wallet.wallet");
+        let mut storage: kaspa_wallet_core::storage::local::WalletStorage =
+            borsh::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for m in &mut storage.metadata {
+            m.indexes = Some(kaspa_wallet_core::derivation::AddressDerivationMeta::new(
+                5_000_000, 0,
+            ));
+        }
+        std::fs::write(&path, borsh::to_vec(&storage).unwrap()).unwrap();
+        let refused = reg.open(&file, Secret::from(PW2)).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("address index"));
+        assert!(!reg.is_open(&file));
+
         reg.delete(&file).await.unwrap();
         assert!(!folder.join("test-wallet.wallet").exists());
+        assert!(!folder.join("test-wallet.wallet.bak").exists());
     }
 
     fn address(prefix: Prefix) -> String {

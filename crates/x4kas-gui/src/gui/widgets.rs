@@ -912,17 +912,31 @@ fn label_slot(ui: &mut Ui, widget: egui::Id, address: &str, label: Option<&Label
 }
 
 /// A known address's label, as a small accent chip after the address. A click edits
-/// the user's label in place, starting from the name shown.
+/// the user's label in place, starting from the name shown. An open wallet's address
+/// gets a chip of its own look (outlined, in the OK color), which no label text from
+/// another source can imitate: a label file can name an attacker's address anything,
+/// "Main / Account 1: Savings" included.
 fn label_chip(ui: &mut Ui, widget: egui::Id, label: &Label) {
+    let wallet = label.source == LabelSource::Wallet;
+    let (fill, stroke, text) = if wallet {
+        (
+            theme::SURFACE,
+            egui::Stroke::new(1.0_f32, theme::OK),
+            theme::OK,
+        )
+    } else {
+        (theme::ACCENT_DIM, egui::Stroke::NONE, theme::ACCENT_BRIGHT)
+    };
     let response = egui::Frame::new()
-        .fill(theme::ACCENT_DIM)
+        .fill(fill)
+        .stroke(stroke)
         .corner_radius(3)
         .inner_margin(Margin::symmetric(4, 1))
         .show(ui, |ui| {
             ui.add(
                 egui::Label::new(
                     RichText::new(&label.name)
-                        .color(theme::ACCENT_BRIGHT)
+                        .color(text)
                         .size(theme::SMALL_FONT_SIZE),
                 )
                 .sense(egui::Sense::click()),
@@ -931,7 +945,7 @@ fn label_chip(ui: &mut Ui, widget: egui::Id, label: &Label) {
         .inner
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     // An open wallet's address is labelled in the Wallet tab, where the label lives.
-    if label.source == LabelSource::Wallet {
+    if wallet {
         response.on_hover_text("An address of your open wallet (label it in the Wallet tab)");
         return;
     }

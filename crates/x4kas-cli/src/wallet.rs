@@ -1,7 +1,8 @@
 //! `x4kas-cli wallet …`: the HD wallets of `~/.x4kas/wallets/` (the GUI's), on rusty-kaspa's
 //! wallet SDK. Commands that read funds or send connect to the node (`--url`, else the
 //! public resolver) and wait for the wallet to sync. Passwords are read from the terminal
-//! without echo, or from `X4KAS_WALLET_SECRET` (and `X4KAS_WALLET_PASSPHRASE`) for scripts.
+//! without echo, or for scripts from `--password-file` (and `--passphrase-file`): never
+//! from the environment, which any process of the same user can read.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -481,23 +482,102 @@ fn kas(sompi: u64) -> String {
     format_sompi_exact(sompi as i64)
 }
 
-fn secret_from_env_or_prompt(var: &str, prompt: &str) -> Result<Secret> {
-    if let Ok(v) = std::env::var(var) {
-        return Ok(Secret::from(v));
+/// Where `--password-file` and `--passphrase-file` point.
+#[derive(Debug, Default)]
+pub struct SecretFiles {
+    pub password: Option<PathBuf>,
+    pub passphrase: Option<PathBuf>,
+}
+
+/// The secrets read from `SecretFiles`, once at the start (a descriptor reads only once).
+struct FileSecrets {
+    password: Option<Secret>,
+    passphrase: Option<Secret>,
+}
+
+static FILE_SECRETS: std::sync::OnceLock<FileSecrets> = std::sync::OnceLock::new();
+
+/// The environment variables earlier versions read secrets from.
+const RETIRED_VARS: [(&str, &str); 2] = [
+    ("X4KAS_WALLET_SECRET", "--password-file"),
+    ("X4KAS_WALLET_PASSPHRASE", "--passphrase-file"),
+];
+
+/// Read the secret files, refusing a regular file others can read and the retired
+/// environment variables (any process of the user can read a process's environment, so
+/// a secret there is no secret: refused rather than ignored, so a script relying on one
+/// stops instead of waiting for a password typed).
+fn load_secret_files(files: &SecretFiles) -> Result<()> {
+    for (var, flag) in RETIRED_VARS {
+        if std::env::var_os(var).is_some() {
+            bail!(
+                "{var} is no longer read: any process of yours can read a program's environment. \
+                 Unset it and use {flag} instead"
+            );
+        }
+    }
+    let read = |path: &Option<PathBuf>| -> Result<Option<Secret>> {
+        path.as_deref().map(read_secret_file).transpose()
+    };
+    let secrets = FileSecrets {
+        password: read(&files.password)?,
+        passphrase: read(&files.passphrase)?,
+    };
+    let _ = FILE_SECRETS.set(secrets);
+    Ok(())
+}
+
+/// A secret from the first line of `path`.
+fn read_secret_file(path: &std::path::Path) -> Result<Secret> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = file.metadata()?;
+        if meta.is_file() && meta.permissions().mode() & 0o077 != 0 {
+            bail!(
+                "{} is readable by others: make it private (chmod 600) first",
+                path.display()
+            );
+        }
+    }
+    let mut text = String::new();
+    let read = file.read_to_string(&mut text);
+    let line = text.lines().next().unwrap_or("").to_string();
+    x4kas_core::wallet::zeroize_string(&mut text);
+    read.map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    if line.is_empty() {
+        bail!("{} holds no secret on its first line", path.display());
+    }
+    Ok(Secret::from(line))
+}
+
+fn file_secrets() -> Option<&'static FileSecrets> {
+    FILE_SECRETS.get()
+}
+
+fn password_from_file_or_prompt(prompt: &str) -> Result<Secret> {
+    if let Some(s) = file_secrets().and_then(|f| f.password.clone()) {
+        return Ok(s);
     }
     let s = rpassword::prompt_password(prompt)?;
     Ok(Secret::from(s))
 }
 
-/// A new password, typed twice, or from `X4KAS_WALLET_SECRET` when `from_env` (never
-/// for `passwd`, where the variable usually holds the old one).
-fn new_password(from_env: bool) -> Result<Secret> {
-    if from_env && let Ok(v) = std::env::var("X4KAS_WALLET_SECRET") {
-        return Ok(Secret::from(v));
+/// A new password, typed twice, or from `--password-file` when `from_file` (never for
+/// `passwd`, where the file holds the old one).
+fn new_password(from_file: bool) -> Result<Secret> {
+    if from_file && let Some(s) = file_secrets().and_then(|f| f.password.clone()) {
+        let text = String::from_utf8_lossy(s.as_ref()).to_string();
+        if let Some(p) = x4kas_core::wallet::password_problem(&text) {
+            bail!("{}", p.to_lowercase());
+        }
+        return Ok(s);
     }
     let a = rpassword::prompt_password("New wallet password: ")?;
-    if a.is_empty() {
-        bail!("the password can't be empty");
+    if let Some(p) = x4kas_core::wallet::password_problem(&a) {
+        bail!("{}", p.to_lowercase());
     }
     let b = rpassword::prompt_password("Again: ")?;
     if a != b {
@@ -510,7 +590,12 @@ fn passphrase(wanted: bool) -> Result<Option<Secret>> {
     if !wanted {
         return Ok(None);
     }
-    secret_from_env_or_prompt("X4KAS_WALLET_PASSPHRASE", "BIP39 passphrase: ").map(Some)
+    if let Some(s) = file_secrets().and_then(|f| f.passphrase.clone()) {
+        return Ok(Some(s));
+    }
+    Ok(Some(Secret::from(rpassword::prompt_password(
+        "BIP39 passphrase: ",
+    )?)))
 }
 
 /// Show a new mnemonic on the terminal (never stdout, which may be a pipe or a log)
@@ -652,6 +737,15 @@ impl Session {
                 "note: through the public resolver, a node someone else runs sees the wallet's \
                  addresses; use --url with your own node for privacy"
             );
+        } else if self
+            .url
+            .as_deref()
+            .is_some_and(x4kas_core::config::unencrypted_remote)
+        {
+            eprintln!(
+                "warning: ws:// to another machine isn't encrypted: anyone on the way sees the \
+                 wallet's addresses and can answer in the node's place; prefer wss://"
+            );
         }
         self.reg
             .set_target(Some(RemoteTarget {
@@ -682,8 +776,7 @@ impl Session {
     /// Open a wallet (asking for its password), and with `online` connect and sync.
     async fn open(&self, wallet: Option<&str>, online: bool) -> Result<(String, Secret)> {
         let file = self.pick(wallet).await?;
-        let secret =
-            secret_from_env_or_prompt("X4KAS_WALLET_SECRET", &format!("Password for `{file}`: "))?;
+        let secret = password_from_file_or_prompt(&format!("Password for `{file}`: "))?;
         if online {
             self.connect().await?;
         }
@@ -747,7 +840,13 @@ fn fee_rate(
 }
 
 /// Run a wallet command; `main` has called `init_storage`.
-pub async fn run(url: Option<&str>, network: &str, cmd: WalletCommand) -> Result<()> {
+pub async fn run(
+    url: Option<&str>,
+    network: &str,
+    cmd: WalletCommand,
+    files: SecretFiles,
+) -> Result<()> {
+    load_secret_files(&files)?;
     let s = Session::new(url, network);
     let result = run_in(&s, cmd).await;
     s.close().await;
@@ -1878,19 +1977,38 @@ async fn speed_up(
         Some(r) => r,
         None => s.reg.fee_rates().await?.priority.max(1.0) * 2.0,
     };
-    let (old, new, _) = s
+    let (quote, _) = s
         .reg
         .speed_up(&file, &acc.id, txid, rate, None, None)
         .await?;
+    // The payments as the wallet recorded them: what the replacement keeps and signs.
+    for (a, v) in &quote.payments {
+        eprintln!("to        {a} | {} KAS", kas(*v));
+        eprintln!("check     {}", address_groups(a, 4).join(" "));
+    }
+    if quote.payments.is_empty() {
+        eprintln!("to        the account's change address");
+    }
     eprintln!("fee rate  {rate:.2} sompi/gram");
-    eprintln!("fees      {} KAS now, {} KAS after", kas(old), kas(new));
+    eprintln!(
+        "fees      {} KAS now, {} KAS after",
+        kas(quote.old_fees),
+        kas(quote.new_fees)
+    );
     if !yes && !confirm("Replace it?")? {
         bail!("cancelled");
     }
     let pass = passphrase(needs_passphrase(s, &file, &acc).await?)?;
-    let (_, _, replaced) = s
+    let (_, replaced) = s
         .reg
-        .speed_up(&file, &acc.id, txid, rate, Some((secret, pass)), Some(new))
+        .speed_up(
+            &file,
+            &acc.id,
+            txid,
+            rate,
+            Some((secret, pass)),
+            Some(quote),
+        )
         .await?;
     if let Some(t) = replaced {
         println!("{t}");

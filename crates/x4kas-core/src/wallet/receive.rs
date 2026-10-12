@@ -5,7 +5,10 @@
 use anyhow::{Result, anyhow, bail};
 use kaspa_addresses::Address;
 
-use crate::format::{format_sompi_exact, parse_kas_to_sompi};
+use crate::format::{clean_text, format_sompi_exact, parse_kas_to_sompi};
+
+/// The longest label or message a payment link's reader keeps, in characters.
+const MAX_LINK_TEXT: usize = 200;
 
 /// The empty addresses in a row most wallets scan past before they stop (BIP44's gap
 /// limit): funds sent to an address further on aren't found when the words are
@@ -71,8 +74,10 @@ impl PaymentUri {
                         .ok_or_else(|| anyhow!("`{value}` isn't a KAS amount"))?;
                     uri.amount = Some(sompi);
                 }
-                "label" => uri.label = Some(value),
-                "message" => uri.message = Some(value),
+                // Shown on the terminal and in the GUI: cleaned of anything that
+                // could drive the terminal or reorder what is shown.
+                "label" => uri.label = Some(clean_text(&value, MAX_LINK_TEXT)),
+                "message" => uri.message = Some(clean_text(&value, MAX_LINK_TEXT)),
                 k if k.starts_with("req-") => {
                     bail!("the link requires `{k}`, which isn't supported")
                 }
@@ -228,6 +233,14 @@ mod tests {
         assert!(PaymentUri::parse(&format!("{ADDR}?req-expires=1")).is_err());
         // Parameters it doesn't know (and doesn't need) are ignored.
         assert!(PaymentUri::parse(&format!("{ADDR}?foo=1&amount=1")).is_ok());
+    }
+
+    #[test]
+    fn a_links_text_cant_drive_the_terminal() {
+        let link = format!("{ADDR}?message=hi%1B%5B8m%0Ato%20kaspa%3Afake&label=a%E2%80%AEb");
+        let uri = PaymentUri::parse(&link).unwrap();
+        assert_eq!(uri.message.as_deref(), Some("hi [8m to kaspa:fake"));
+        assert_eq!(uri.label.as_deref(), Some("ab"));
     }
 
     #[test]

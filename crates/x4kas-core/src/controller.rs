@@ -295,12 +295,14 @@ pub fn spawn(
         }
     };
     let mut app_tasks = args.app_tasks;
+    let wallets = crate::wallet::WalletRegistry::new(app.clone(), wallet_network);
     // Auto-lock runs here, not in the GUI's frames: a minimized window draws none. It
-    // closes through the command channel (a weak sender, so it never keeps the channel
-    // open), so a close runs as any wallet request and shutdown waits for it.
-    app_tasks.push(rt.spawn(auto_lock(app.clone(), tx.downgrade())));
+    // closes the wallets through the registry itself, not the command channel: a
+    // controller held up (a save waiting on a lock another process holds, a slow
+    // request) must never keep a wallet open past its lock time.
+    app_tasks.push(rt.spawn(auto_lock(app.clone(), wallets.clone())));
     let controller = Controller {
-        wallets: crate::wallet::WalletRegistry::new(app.clone(), wallet_network),
+        wallets,
         wallet_estimates: Default::default(),
         wallet_tasks: tokio::task::JoinSet::new(),
         app,
@@ -326,8 +328,8 @@ pub fn spawn(
 /// Lock (close) the open wallets after the idle period the wallet settings set, or when
 /// the machine wakes from sleep. Input is what the GUI counts in
 /// `WalletsState::input_seq`; a lock bumps `lock_seq` for the GUI to drop its secrets.
-async fn auto_lock(app: Arc<RwLock<App>>, commands: mpsc::WeakUnboundedSender<UiCommand>) {
-    use crate::wallet::{AutoLock, WalletCommand, WalletNotice, clocks};
+async fn auto_lock(app: Arc<RwLock<App>>, wallets: Arc<crate::wallet::WalletRegistry>) {
+    use crate::wallet::{AutoLock, WalletNotice, clocks};
     let (awake, total) = clocks();
     let mut clock = AutoLock::new(awake, total);
     let mut seen_input = app.read().await.wallets.input_seq;
@@ -360,11 +362,16 @@ async fn auto_lock(app: Arc<RwLock<App>>, commands: mpsc::WeakUnboundedSender<Ui
         }
         a.mark_dirty();
         drop(a);
-        let Some(tx) = commands.upgrade() else {
-            return;
-        };
+        // Each in a task of its own, not aborted with this one: a close cut short at
+        // shutdown would leave the wallet half closed (shutdown then closes the rest).
+        // A close waits for a send in progress (`quiesce`), never for the controller.
         for file in open {
-            let _ = tx.send(UiCommand::Wallet(Box::new(WalletCommand::Close(file))));
+            let wallets = wallets.clone();
+            tokio::spawn(async move {
+                if let Err(e) = wallets.close(&file).await {
+                    tracing::warn!(file, "auto-lock closing the wallet: {e:#}");
+                }
+            });
         }
     }
 }
@@ -1357,7 +1364,12 @@ impl Controller {
         // Applied to the file as it is, keeping what the CLI changed since launch. The
         // app takes only its own edit: the CLI's changes apply from the next launch, as
         // it says, so a shorter retention set there never deletes data unasked.
-        let saved = crate::config::IndexSettings::update_file(&[edit]);
+        // Off the controller's thread: the save waits (up to `config::LOCK_WAIT`) for a
+        // lock another process may hold.
+        let saved =
+            tokio::task::spawn_blocking(move || crate::config::IndexSettings::update_file(&[edit]))
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
         tracing::info!(edit = ?edit, "index settings changed");
         let mut app = self.app.write().await;
         app.index_settings.apply(edit);
@@ -1380,7 +1392,13 @@ impl Controller {
         tracing::info!(edit = ?edit, "log settings changed");
         // Applied to the file as it is, keeping what the CLI changed since launch; the
         // app takes only its own edit, as for the index settings.
-        let saved = LogSettings::update_file(std::slice::from_ref(&edit));
+        // Off the controller's thread, as the index settings' save.
+        let file_edit = edit.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            LogSettings::update_file(std::slice::from_ref(&file_edit))
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
         let mut app = self.app.write().await;
         app.logs.settings.apply(edit);
         let mut error = match saved {

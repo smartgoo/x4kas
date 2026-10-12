@@ -412,9 +412,84 @@ pub fn kaspa_stream_tx_url(txid: &str) -> String {
     format!("https://kaspa.stream/transactions/{txid}")
 }
 
+/// Whether `c` changes how text around it shows without being seen itself: bidi
+/// overrides and isolates (which can show an address or amount reversed), and
+/// zero-width characters (which hide differences between two strings).
+fn is_invisible_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Text from outside (a label file, a payment link, a wallet file's plain header) made
+/// safe to show: control characters (terminal escape sequences, newlines) become
+/// spaces, invisible formatting characters go, runs of spaces fold into one, and it is
+/// cut to `max_chars` with an ellipsis. A label or message can then neither drive the
+/// terminal (hiding or faking the lines around it, writing the clipboard) nor reorder
+/// or hide characters on screen.
+pub fn clean_text(text: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max_chars * 4));
+    let mut count = 0;
+    let mut last_space = true;
+    for c in text.chars() {
+        if is_invisible_control(c) {
+            continue;
+        }
+        let c = if c.is_control() || c.is_whitespace() {
+            ' '
+        } else {
+            c
+        };
+        if c == ' ' {
+            if last_space {
+                continue;
+            }
+            last_space = true;
+        } else {
+            last_space = false;
+        }
+        if count == max_chars {
+            out.truncate(out.trim_end().len());
+            out.push('…');
+            return out;
+        }
+        out.push(c);
+        count += 1;
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_text_defuses_escapes_and_invisible_characters() {
+        assert_eq!(
+            clean_text("hi\x1b[8m\nto       kaspa:fake", 100),
+            "hi [8m to kaspa:fake"
+        );
+        assert_eq!(
+            clean_text("\x1b]52;c;ZXZpbA==\x07x", 100),
+            "]52;c;ZXZpbA== x"
+        );
+        assert_eq!(clean_text("pay\u{202E}lapyap", 100), "paylapyap");
+        assert_eq!(clean_text("a\u{200B}b\u{FEFF}c", 100), "abc");
+        assert_eq!(
+            clean_text("  Exchange  hot\twallet ", 100),
+            "Exchange hot wallet"
+        );
+        assert_eq!(clean_text("abcdef", 3), "abc…");
+        assert_eq!(clean_text("ab cdef", 3), "ab…");
+        assert_eq!(clean_text("Café Ł", 100), "Café Ł");
+    }
 
     #[test]
     fn usd_amounts() {

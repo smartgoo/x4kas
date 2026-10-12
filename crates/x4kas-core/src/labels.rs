@@ -139,6 +139,18 @@ pub struct OnlineEntry {
     pub fetched_at_ms: u64,
 }
 
+impl OnlineEntry {
+    /// Whether the answer can be used: from an online source (the file is plain JSON
+    /// anyone with access to it can edit, so an entry claiming another source, the
+    /// wallet's above all, is refused), fetched no later than now and within
+    /// `ONLINE_TTL`.
+    fn is_fresh(&self, now_ms: u64) -> bool {
+        matches!(self.source, LabelSource::Kns | LabelSource::KasFyi)
+            && self.fetched_at_ms <= now_ms.saturating_add(60_000)
+            && now_ms.saturating_sub(self.fetched_at_ms) < ONLINE_TTL.as_millis() as u64
+    }
+}
+
 /// Online answers, `~/.x4kas/labels/online_cache.json`, keyed by `source:address`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnlineCache {
@@ -173,13 +185,17 @@ impl OnlineCache {
     pub fn get(&self, source: LabelSource, address: &str, now_ms: u64) -> Option<&OnlineEntry> {
         self.entries
             .get(&Self::key(source, address))
-            .filter(|e| now_ms.saturating_sub(e.fetched_at_ms) < ONLINE_TTL.as_millis() as u64)
+            .filter(|e| e.source == source && e.is_fresh(now_ms))
     }
 
     pub fn put(&mut self, address: &str, entry: OnlineEntry) {
         self.entries.insert(Self::key(entry.source, address), entry);
     }
 }
+
+/// The longest label shown, in characters: a longer one would crowd the address it
+/// labels out of its row.
+pub const MAX_LABEL_CHARS: usize = 48;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -203,7 +219,7 @@ impl Default for Label {
 impl Label {
     pub fn new(name: &str, source: LabelSource) -> Self {
         Self {
-            name: name.to_string(),
+            name: crate::format::clean_text(name, MAX_LABEL_CHARS),
             source,
             link: None,
             categories: Vec::new(),
@@ -456,7 +472,12 @@ impl LabelBook {
     }
 
     /// Set a label unless a stronger source already names the address.
-    fn apply_one(&mut self, address: &str, label: Label) {
+    fn apply_one(&mut self, address: &str, mut label: Label) {
+        // Labels come from files and services anyone may write: shown cleaned.
+        label.name = crate::format::clean_text(&label.name, MAX_LABEL_CHARS);
+        if label.name.is_empty() {
+            return;
+        }
         if label.source.is_entity()
             && !self
                 .entity
@@ -477,6 +498,9 @@ impl LabelBook {
 
     /// Apply an online answer (kas.fyi or KNS).
     pub fn apply_online(&mut self, address: &str, entry: &OnlineEntry) {
+        if !matches!(entry.source, LabelSource::Kns | LabelSource::KasFyi) {
+            return;
+        }
         if let Some(name) = &entry.name {
             self.apply_one(
                 address,
@@ -493,8 +517,9 @@ impl LabelBook {
     /// Apply every cached online answer that is still fresh.
     pub fn apply_online_cache(&mut self, cache: &OnlineCache, now_ms: u64) {
         for (key, entry) in &cache.entries {
-            if let Some((_, address)) = key.split_once(':')
-                && now_ms.saturating_sub(entry.fetched_at_ms) < ONLINE_TTL.as_millis() as u64
+            if let Some((source, address)) = key.split_once(':')
+                && source == entry.source.label()
+                && entry.is_fresh(now_ms)
             {
                 self.apply_online(address, entry);
             }
@@ -829,6 +854,41 @@ mod tests {
             SystemTime::now(),
         );
         assert_eq!(book.name(burn), Some("Mine"));
+    }
+
+    #[test]
+    fn a_forged_online_cache_entry_is_refused() {
+        let attacker = "kaspa:qattacker";
+        let entry = |source, fetched_at_ms| OnlineEntry {
+            source,
+            name: Some("Main / Account 1: Savings".into()),
+            link: None,
+            categories: Vec::new(),
+            fetched_at_ms,
+        };
+        let now = 10 * ONLINE_TTL.as_millis() as u64;
+        let mut cache = OnlineCache::default();
+        // Claims to be the open wallet's label.
+        cache
+            .entries
+            .insert(format!("KNS:{attacker}"), entry(LabelSource::Wallet, now));
+        // Stamped in the future, so it never expires.
+        cache.entries.insert(
+            "KNS:kaspa:qfuture".into(),
+            entry(LabelSource::Kns, u64::MAX),
+        );
+        // Under one source's key, claiming another.
+        cache
+            .entries
+            .insert("KNS:kaspa:qmixed".into(), entry(LabelSource::KasFyi, now));
+        let mut book = LabelBook::default();
+        book.apply_online_cache(&cache, now);
+        assert_eq!(book.get(attacker), None);
+        assert_eq!(book.get("kaspa:qfuture"), None);
+        assert_eq!(book.get("kaspa:qmixed"), None);
+        assert!(cache.get(LabelSource::Wallet, attacker, now).is_none());
+        book.apply_online(attacker, &entry(LabelSource::Wallet, now));
+        assert_eq!(book.get(attacker), None);
     }
 
     #[test]

@@ -175,6 +175,10 @@ pub struct AccountView {
     /// Receive addresses in a row, at the end of the chain, never used: past
     /// [`super::GAP_LIMIT`], a restore elsewhere misses funds sent to the last ones.
     pub receive_gap: u32,
+    /// The same for the change chain. Each send moves it on by one used address, so a
+    /// gap past [`super::GAP_LIMIT`] means the index was moved (the wallet file keeps it
+    /// unencrypted): change sent there is out of a restore's sight.
+    pub change_gap: u32,
 }
 
 impl AccountView {
@@ -381,6 +385,8 @@ pub enum SendWarning {
     LargeShare { percent: u64 },
     /// The fees are this many tenths of a percent of the amount.
     HighFee { permille: u64 },
+    /// The change goes this many addresses past the last used one of the change chain.
+    ChangeGap { gap: u32 },
 }
 
 impl SendWarning {
@@ -404,6 +410,11 @@ impl SendWarning {
                 "The fees are {}.{}% of the amount sent",
                 permille / 10,
                 permille % 10
+            ),
+            SendWarning::ChangeGap { gap } => format!(
+                "The change goes {gap} addresses past the last used change address: a restore \
+                 from the recovery words may not find it. The wallet file's address index may \
+                 have been changed; rescan the account (Deep scan) before sending"
             ),
         }
     }
@@ -519,11 +530,20 @@ pub struct SpeedUpState {
     pub txid: String,
     pub fee_rate: f64,
     pub busy: bool,
-    /// The original's fees and the replacement's.
-    pub fees: Option<(u64, u64)>,
+    /// The replacement worked out for `fee_rate`: what the user reviews and signs.
+    pub quote: Option<SpeedUpQuote>,
     /// The replacement's id, once submitted.
     pub replaced_by: Option<String>,
     pub error: Option<String>,
+}
+
+/// A replacement worked out: the original's fees, the replacement's, and the payments
+/// it keeps (address, sompi), all from the wallet's own record of the transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SpeedUpQuote {
+    pub old_fees: u64,
+    pub new_fees: u64,
+    pub payments: Vec<(String, u64)>,
 }
 
 /// A PSKB request's answer.

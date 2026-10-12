@@ -48,6 +48,7 @@ qrcode = { version = "0.14", default-features = false }
 workflow-log = "0.18"
 workflow-core = "0.18"
 libc = "0.2"
+borsh = "1"
 sysinfo = { version = "0.38", default-features = false, features = ["system"] }
 eframe = { version = "0.33", features = ["persistence"] }
 egui_extras = "0.33"

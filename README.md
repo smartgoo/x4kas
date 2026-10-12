@@ -107,7 +107,7 @@ x4kas-cli watch --list Exchanges
 # Labels
 x4kas-cli labels set kaspa:qq... "My wallet"
 
-# Wallets (~/.x4kas/wallets/; passwords are asked for, or X4KAS_WALLET_SECRET)
+# Wallets (~/.x4kas/wallets/; passwords are asked for, or read with --password-file)
 x4kas-cli wallet create "Savings" --words 24
 x4kas-cli --url ws://127.0.0.1:17110 wallet balance
 x4kas-cli wallet address list --chain receive

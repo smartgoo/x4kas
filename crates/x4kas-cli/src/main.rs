@@ -264,6 +264,15 @@ mod tests {
         assert!(parse(&["wallet", "send", "kaspa:qq?amount=1"]).is_ok());
         assert!(parse(&["wallet", "receive", "--amount", "2.5", "--qr"]).is_ok());
         assert!(parse(&["wallet", "backup", "--key", "1"]).is_ok());
+        assert!(parse(&["wallet", "label", "set", "tx", "ab", "Rent"]).is_ok());
+        assert!(parse(&["wallet", "label", "set", "nope", "ab", "x"]).is_err());
+        assert!(parse(&["wallet", "message", "verify", "kaspa:qq", "ab", "hi"]).is_ok());
+        assert!(parse(&["wallet", "pskb", "create", "kaspa:qq", "1", "--usd"]).is_ok());
+        assert!(parse(&["wallet", "pskb", "sign", "-"]).is_ok());
+        assert!(parse(&["wallet", "speed-up", "ab", "--fee-rate", "3"]).is_ok());
+        assert!(parse(&["wallet", "utxo", "freeze", "--address", "kaspa:qq"]).is_ok());
+        assert!(parse(&["wallet", "utxo", "list", "--sort", "largest", "--usd"]).is_ok());
+        assert!(parse(&["wallet", "history", "--csv"]).is_ok());
     }
 
     #[test]

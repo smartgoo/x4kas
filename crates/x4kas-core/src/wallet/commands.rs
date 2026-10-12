@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use tokio::sync::RwLock;
 
+use super::meta::LabelKind;
 use super::service::{CreateWallet, SendDraft, WalletRegistry};
 use super::state::*;
 use super::{Secret, generate_mnemonic};
@@ -127,6 +128,69 @@ pub enum WalletCommand {
     },
     /// Save the wallets' settings (auto-lock) and apply them.
     Settings(super::WalletSettings),
+    /// Set (or with an empty label, remove) a wallet label.
+    SetLabel {
+        file: String,
+        kind: LabelKind,
+        key: String,
+        label: String,
+    },
+    /// Apply a BIP329 label file.
+    ImportLabels {
+        file: String,
+        path: PathBuf,
+    },
+    /// Write the wallet's labels as a BIP329 file under the exports folder.
+    ExportLabels(String),
+    /// Write an account's history as CSV under the exports folder.
+    ExportHistory {
+        file: String,
+        account: String,
+    },
+    SignMessage {
+        request: u64,
+        file: String,
+        account: String,
+        address: String,
+        message: String,
+        wallet_secret: Secret,
+        payment_secret: Option<Secret>,
+    },
+    /// The unsigned PSKB of a reviewed send (`App.wallets.pskb`).
+    PskbCreate {
+        request: u64,
+        file: String,
+        draft: SendDraft,
+        preview: SendPreview,
+    },
+    /// Read a PSKB to show what it does.
+    PskbRead {
+        request: u64,
+        file: String,
+        text: String,
+    },
+    PskbSign {
+        request: u64,
+        file: String,
+        account: String,
+        text: String,
+        wallet_secret: Secret,
+        payment_secret: Option<Secret>,
+    },
+    PskbBroadcast {
+        request: u64,
+        file: String,
+        account: String,
+        text: String,
+    },
+    /// Work out a replacement's fees (`secrets: None`), or sign and submit it.
+    SpeedUp {
+        file: String,
+        account: String,
+        txid: String,
+        fee_rate: f64,
+        secrets: Option<(Secret, Option<Secret>)>,
+    },
 }
 
 impl WalletCommand {
@@ -157,6 +221,16 @@ impl WalletCommand {
             WalletCommand::RevealSecret { .. } => "RevealSecret",
             WalletCommand::MarkBackedUp { .. } => "MarkBackedUp",
             WalletCommand::Settings(_) => "Settings",
+            WalletCommand::SetLabel { .. } => "SetLabel",
+            WalletCommand::ImportLabels { .. } => "ImportLabels",
+            WalletCommand::ExportLabels(_) => "ExportLabels",
+            WalletCommand::ExportHistory { .. } => "ExportHistory",
+            WalletCommand::SignMessage { .. } => "SignMessage",
+            WalletCommand::PskbCreate { .. } => "PskbCreate",
+            WalletCommand::PskbRead { .. } => "PskbRead",
+            WalletCommand::PskbSign { .. } => "PskbSign",
+            WalletCommand::PskbBroadcast { .. } => "PskbBroadcast",
+            WalletCommand::SpeedUp { .. } => "SpeedUp",
         }
     }
 }
@@ -202,6 +276,39 @@ async fn busy(app: &Arc<RwLock<App>>, file: &str, what: Option<&str>) {
         None => app.wallets.busy.remove(file),
     };
     app.mark_dirty();
+}
+
+async fn pskb_outcome(app: &Arc<RwLock<App>>, request: u64, result: anyhow::Result<PskbDone>) {
+    if let Err(e) = &result {
+        tracing::warn!("wallet PSKB: {e:#}");
+    }
+    let mut a = app.write().await;
+    a.wallets.pskb = Some(PskbOutcome {
+        request,
+        result: result.map_err(|e| format!("{e:#}")),
+    });
+    a.mark_dirty();
+}
+
+/// Write an export under the exports folder; the notice says where.
+async fn export(app: &Arc<RwLock<App>>, path: PathBuf, text: anyhow::Result<String>, what: &str) {
+    let written = match text {
+        Ok(text) => {
+            let p = path.clone();
+            tokio::task::spawn_blocking(move || crate::index::export::write(&p, &text))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+        }
+        Err(e) => Err(e),
+    };
+    match written {
+        Ok(()) => {
+            tracing::info!("wallet {what} exported");
+            done(app, format!("Exported the {what} to {}", path.display())).await
+        }
+        Err(e) => fail(app, &format!("Couldn't export the {what}"), e).await,
+    }
 }
 
 /// Run one command to the end, writing its outcome into `app.wallets`.
@@ -535,6 +642,163 @@ pub async fn run(
                 }
                 Err(e) => Some(format!("save: {e}")),
             };
+            a.mark_dirty();
+        }
+        WalletCommand::SetLabel {
+            file,
+            kind,
+            key,
+            label,
+        } => {
+            if let Err(e) = reg.set_label(&file, kind, &key, &label).await {
+                fail(&app, "Couldn't save the label", e).await;
+            }
+        }
+        WalletCommand::ImportLabels { file, path } => {
+            let text = tokio::fs::read_to_string(&path)
+                .await
+                .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()));
+            let result = match text {
+                Ok(t) => reg.import_bip329(&file, &t).await,
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(line) => done(&app, line).await,
+                Err(e) => fail(&app, "Couldn't import the labels", e).await,
+            }
+        }
+        WalletCommand::ExportLabels(file) => {
+            let path = crate::index::export::export_path(
+                &format!("{file}-labels"),
+                crate::index::export::ExportFormat::Json,
+            )
+            .with_extension("jsonl");
+            let text = reg.export_bip329(&file).await;
+            export(&app, path, text, "labels (BIP329)").await;
+        }
+        WalletCommand::ExportHistory { file, account } => {
+            let name = app
+                .read()
+                .await
+                .wallets
+                .open
+                .get(&file)
+                .and_then(|w| w.account(&account))
+                .map(|a| a.display_name())
+                .unwrap_or_default();
+            let path = crate::index::export::export_path(
+                &format!("{file}-{name}-history"),
+                crate::index::export::ExportFormat::Csv,
+            );
+            let text = reg.history_csv(&file, &account).await;
+            export(&app, path, text, "history").await;
+        }
+        WalletCommand::SignMessage {
+            request,
+            file,
+            account,
+            address,
+            message,
+            wallet_secret,
+            payment_secret,
+        } => {
+            let result = reg
+                .sign_message(
+                    &file,
+                    &account,
+                    &address,
+                    &message,
+                    wallet_secret,
+                    payment_secret,
+                )
+                .await;
+            let mut a = app.write().await;
+            a.wallets.signed_message = Some(SignedMessage {
+                request,
+                address,
+                result: result.map_err(|e| format!("{e:#}")),
+            });
+            a.mark_dirty();
+        }
+        WalletCommand::PskbCreate {
+            request,
+            file,
+            draft,
+            preview,
+        } => {
+            let result = reg.pskb_create(&file, &draft, &preview).await;
+            pskb_outcome(&app, request, result).await;
+        }
+        WalletCommand::PskbRead {
+            request,
+            file,
+            text,
+        } => {
+            let result = reg.pskb_read(&file, &text);
+            pskb_outcome(&app, request, result).await;
+        }
+        WalletCommand::PskbSign {
+            request,
+            file,
+            account,
+            text,
+            wallet_secret,
+            payment_secret,
+        } => {
+            let result = reg
+                .pskb_sign(&file, &account, &text, wallet_secret, payment_secret)
+                .await;
+            pskb_outcome(&app, request, result).await;
+        }
+        WalletCommand::PskbBroadcast {
+            request,
+            file,
+            account,
+            text,
+        } => {
+            let result = reg.pskb_broadcast(&file, &account, &text).await;
+            pskb_outcome(&app, request, result).await;
+        }
+        WalletCommand::SpeedUp {
+            file,
+            account,
+            txid,
+            fee_rate,
+            secrets,
+        } => {
+            let submit = secrets.is_some();
+            {
+                let mut a = app.write().await;
+                let s = a.wallets.speed_up.get_or_insert_with(Default::default);
+                if s.txid != txid || s.file != file {
+                    *s = SpeedUpState::default();
+                }
+                s.file = file.clone();
+                s.txid = txid.clone();
+                s.fee_rate = fee_rate;
+                s.busy = true;
+                s.error = None;
+                a.mark_dirty();
+            }
+            let result = reg
+                .speed_up(&file, &account, &txid, fee_rate, secrets)
+                .await;
+            let mut a = app.write().await;
+            if let Some(s) = a.wallets.speed_up.as_mut().filter(|s| s.txid == txid) {
+                s.busy = false;
+                match result {
+                    Ok((old, new, replaced)) => {
+                        s.fees = Some((old, new));
+                        s.replaced_by = replaced;
+                    }
+                    Err(e) => {
+                        if submit {
+                            tracing::warn!(file, "wallet speed-up failed: {e:#}");
+                        }
+                        s.error = Some(format!("{e:#}"));
+                    }
+                }
+            }
             a.mark_dirty();
         }
     }

@@ -9253,6 +9253,7 @@ dependencies = [
  "kaspa-txscript",
  "kaspa-wallet-core",
  "kaspa-wallet-keys",
+ "kaspa-wallet-pskt",
  "kaspa-wrpc-client",
  "log",
  "qrcode",

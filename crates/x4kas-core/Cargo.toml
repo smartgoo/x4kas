@@ -29,6 +29,7 @@ kaspa-wallet-keys.workspace = true
 kaspa-bip32.workspace = true
 kaspa-consensus-core.workspace = true
 kaspa-txscript.workspace = true
+kaspa-wallet-pskt.workspace = true
 qrcode.workspace = true
 log.workspace = true
 tracing.workspace = true

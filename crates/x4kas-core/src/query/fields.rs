@@ -246,7 +246,7 @@ pub struct FieldSpec {
 pub const PROTOCOLS: &[&str] = &["krc", "kns", "kasia", "kasplex", "ksocial", "igra"];
 pub const SCRIPT_CLASSES: &[&str] = &["p2pk", "p2pk_ecdsa", "p2sh", "non_standard"];
 pub const SUBNETWORKS: &[&str] = &["native", "coinbase", "other"];
-pub const LABEL_SOURCES: &[&str] = &["user", "kas_fyi", "kaspa_org", "kns", "heuristic"];
+pub const LABEL_SOURCES: &[&str] = &["wallet", "user", "kas_fyi", "kaspa_org", "kns", "heuristic"];
 pub const ADDRESS_TYPES: &[&str] = &["p2pk", "p2pk_ecdsa", "p2sh"];
 
 macro_rules! field {
@@ -1133,7 +1133,7 @@ pub static CATALOG: &[FieldSpec] = &[
         Enum(LABEL_SOURCES),
         Lookup,
         "Identity",
-        "Where the label comes from: user, kas_fyi, kaspa_org, kns, heuristic."
+        "Where the label comes from: wallet (an open wallet's address), user, kas_fyi, kaspa_org, kns, heuristic."
     ),
     field!(
         AddrCategory,
@@ -1508,6 +1508,7 @@ mod tests {
             LabelSource::KaspaOrg => "kaspa_org",
             LabelSource::Kns => "kns",
             LabelSource::Heuristic => "heuristic",
+            LabelSource::Wallet => "wallet",
         }
     }
 

@@ -929,14 +929,19 @@ fn label_chip(ui: &mut Ui, widget: egui::Id, label: &Label) {
             )
         })
         .inner
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!(
-            "{}\nClick to edit your label",
-            match label.source {
-                LabelSource::User => "Your label".to_string(),
-                source => format!("Label from {}", source.label()),
-            }
-        ));
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    // An open wallet's address is labelled in the Wallet tab, where the label lives.
+    if label.source == LabelSource::Wallet {
+        response.on_hover_text("An address of your open wallet (label it in the Wallet tab)");
+        return;
+    }
+    let response = response.on_hover_text(format!(
+        "{}\nClick to edit your label",
+        match label.source {
+            LabelSource::User => "Your label".to_string(),
+            source => format!("Label from {}", source.label()),
+        }
+    ));
     if response.clicked() {
         start_label_edit(ui.ctx(), widget, &label.name);
     }

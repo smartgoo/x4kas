@@ -17,6 +17,13 @@ Notable changes to x4kas. The format follows [Keep a Changelog](https://keepacha
 - Wallets auto-lock after a period without input and when the computer wakes from sleep.
 - Checks before sending: own or never-paid addresses, large shares of the balance, high fees, and addresses shown in groups.
 - Payment links and QR codes for receiving, and a warning past the gap limit.
+- Wallet labels for addresses, transactions and UTXOs, shown across the app and exchanged as BIP329.
+- A privacy check before sending: linked addresses and how visible the change is.
+- Offline signing with PSKBs, from watch-only accounts.
+- Speed up a stuck transaction by replacing it with a higher fee.
+- Message signing and verification.
+- USD values and amounts entered in USD.
+- Wallet history export to CSV, and a UTXO list with filters, sorting, ages and freezing by address.
 
 ### Fixed
 

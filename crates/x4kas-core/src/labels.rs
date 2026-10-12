@@ -29,6 +29,9 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LabelSource {
+    /// An address of a wallet open in x4kas: its wallet and account, and the wallet's
+    /// own label for it.
+    Wallet,
     User,
     /// kas.fyi's per-address tag (needs an API key; opt-in).
     KasFyi,
@@ -42,6 +45,7 @@ pub enum LabelSource {
 impl LabelSource {
     pub fn label(&self) -> &'static str {
         match self {
+            Self::Wallet => "your wallet",
             Self::User => "your label",
             Self::KasFyi => "kas.fyi",
             Self::KaspaOrg => "api.kaspa.org",
@@ -54,13 +58,14 @@ impl LabelSource {
     /// rather than one address: the user's notes and `.kas` names are per address, so
     /// two of them never prove two owners and the clustering guard ignores them.
     pub fn is_entity(&self) -> bool {
-        !matches!(self, Self::User | Self::Kns)
+        !matches!(self, Self::Wallet | Self::User | Self::Kns)
     }
 
     /// Precedence: a label only replaces one of a weaker (or the same) source, so a
     /// fresh kaspa.org list replaces the cached one and KNS doesn't.
     fn rank(&self) -> u8 {
         match self {
+            Self::Wallet => 6,
             Self::User => 5,
             Self::KasFyi => 4,
             Self::KaspaOrg => 3,
@@ -262,6 +267,9 @@ pub struct LabelBook {
     heuristic: BTreeMap<String, String>,
     /// When the kaspa.org list was last fetched (from the cache file's age on load).
     pub kaspa_org_refreshed: Option<SystemTime>,
+    /// The open wallets' addresses (the strongest source), while they are open; not
+    /// saved.
+    wallet: BTreeMap<String, String>,
 }
 
 impl Default for LabelBook {
@@ -280,6 +288,7 @@ impl LabelBook {
             user: UserLabels::default(),
             heuristic: BTreeMap::new(),
             kaspa_org_refreshed: None,
+            wallet: BTreeMap::new(),
         };
         for network in config::valid_networks() {
             if let Some(burn) = emission::burn_address(network) {
@@ -317,6 +326,7 @@ impl LabelBook {
             .extend(std::mem::take(&mut self.heuristic));
         rebuilt.apply_heuristic();
         rebuilt.user = std::mem::take(&mut self.user);
+        rebuilt.wallet = std::mem::take(&mut self.wallet);
         rebuilt.apply_user();
         *self = rebuilt;
     }
@@ -496,6 +506,21 @@ impl LabelBook {
             self.map
                 .insert(address.clone(), Label::new(name, LabelSource::User));
         }
+        for (address, name) in &self.wallet {
+            self.map
+                .insert(address.clone(), Label::new(name, LabelSource::Wallet));
+        }
+    }
+
+    /// The open wallets' addresses and their names. Returns whether anything changed,
+    /// so callers can skip republishing the book.
+    pub fn set_wallet(&mut self, labels: BTreeMap<String, String>) -> bool {
+        if labels == self.wallet {
+            return false;
+        }
+        self.wallet = labels;
+        self.rebuild();
+        true
     }
 }
 

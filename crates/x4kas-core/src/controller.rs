@@ -667,6 +667,7 @@ impl Controller {
             Err(e) => return self.chain_failed(e).await,
         };
         self.index = Some(store.clone());
+        self.wallets.set_index(Some(&store));
         // Watched saved queries re-run as the index moves.
         crate::query::watch::start_query_watch(store, self.app.clone(), &mut self.polling);
 
@@ -701,6 +702,7 @@ impl Controller {
         self.polling.stop_chain().await;
         self.stop_query().await;
         self.index = None;
+        self.wallets.set_index(None);
         {
             let mut app = self.app.write().await;
             app.clear_chain_data();
@@ -733,6 +735,7 @@ impl Controller {
         self.polling.abort_all();
         self.stop_query().await;
         self.index = None;
+        self.wallets.set_index(None);
         // The writer finishes its batch and releases the store before we go on, so a
         // reconnect can reopen it.
         self.polling.stop_index().await;

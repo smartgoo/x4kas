@@ -74,6 +74,8 @@ pub struct AddressRow {
     /// Whether it ever received anything (it holds UTXOs, or the wallet's history has
     /// it as a receiver).
     pub used: bool,
+    /// The wallet's label for it.
+    pub label: Option<String>,
 }
 
 /// Where a UTXO stands.
@@ -112,6 +114,8 @@ pub struct UtxoRow {
     pub state: UtxoState,
     /// On the account's freeze list: automatic selection never spends it.
     pub frozen: bool,
+    /// The wallet's label for the output, else its address's.
+    pub label: Option<String>,
 }
 
 /// A transaction output: the transaction id (hex) and the output's index.
@@ -244,6 +248,8 @@ pub struct OpenWalletView {
     pub sync: SyncView,
     /// The node's DAA score as the wallet last saw it.
     pub daa_score: Option<u64>,
+    /// The user's labels (`<file>.meta.toml`).
+    pub labels: super::meta::WalletLabels,
 }
 
 impl OpenWalletView {
@@ -314,6 +320,8 @@ pub struct HistoryRow {
     pub time_ms: Option<u64>,
     /// The outputs' addresses (incoming) or the payment's destinations (outgoing).
     pub addresses: Vec<String>,
+    /// The wallet's label for the transaction.
+    pub label: Option<String>,
 }
 
 /// A page of an account's history.
@@ -343,6 +351,8 @@ pub struct SendPreview {
     pub inputs: Vec<Outpoint>,
     /// What deserves a second look before signing.
     pub warnings: Vec<SendWarning>,
+    /// What the send reveals about the wallet.
+    pub privacy: Option<super::privacy::PrivacyReport>,
 }
 
 /// A send's share of the account's spendable balance from which it is called large.
@@ -476,6 +486,53 @@ pub struct WalletsState {
     pub settings: super::WalletSettings,
     /// Why the settings couldn't be loaded or saved, if so.
     pub settings_error: Option<String>,
+    /// The last PSKB made, signed, read or broadcast.
+    pub pskb: Option<PskbOutcome>,
+    /// The last message signed.
+    pub signed_message: Option<SignedMessage>,
+    /// The transaction being sped up (replaced with a higher fee), and how it went.
+    pub speed_up: Option<SpeedUpState>,
+}
+
+/// A replacement in the works: its fees worked out, then submitted.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SpeedUpState {
+    pub file: String,
+    pub txid: String,
+    pub fee_rate: f64,
+    pub busy: bool,
+    /// The original's fees and the replacement's.
+    pub fees: Option<(u64, u64)>,
+    /// The replacement's id, once submitted.
+    pub replaced_by: Option<String>,
+    pub error: Option<String>,
+}
+
+/// A PSKB request's answer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PskbOutcome {
+    pub request: u64,
+    pub result: Result<PskbDone, String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PskbDone {
+    /// A bundle (made, signed or read) in its text form, with what it does.
+    Bundle {
+        text: String,
+        summary: super::pskb::PskbSummary,
+    },
+    Broadcast {
+        txids: Vec<String>,
+    },
+}
+
+/// A signed message's answer: the signature (hex) or why not.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SignedMessage {
+    pub request: u64,
+    pub address: String,
+    pub result: Result<String, String>,
 }
 
 /// A key's recovery secret, decrypted for the user to write down. Its `Drop` zeroizes it.

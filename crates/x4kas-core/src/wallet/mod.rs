@@ -1,11 +1,16 @@
 //! HD wallets on rusty-kaspa's wallet SDK (`kaspa-wallet-core`): wallet files under
 //! `~/.x4kas/wallets/`, several open at once, BIP44 accounts with their receive and
 //! change chains, address scanning, a UTXO view with freezing, and sends with automatic
-//! or manual UTXO selection.
+//! or manual UTXO selection; backups, auto-lock, send checks and payment links; labels
+//! (BIP329), a privacy check, offline signing (PSKB), replace by fee and message signing.
 
+pub mod bip329;
 pub mod coins;
 pub mod commands;
+pub mod message;
 pub mod meta;
+pub mod privacy;
+pub mod pskb;
 pub mod receive;
 mod service;
 pub mod settings;
@@ -13,6 +18,9 @@ pub mod state;
 
 pub use commands::{EstimateGenerations, WalletCommand};
 pub use kaspa_wallet_core::prelude::Secret;
+pub use meta::{LabelKind, WalletLabels};
+pub use privacy::PrivacyReport;
+pub use pskb::PskbSummary;
 pub use receive::{GAP_LIMIT, PaymentUri, QrMatrix, address_groups};
 pub use service::{
     CoinControl, CreateWallet, SendDraft, SendTarget, WalletRegistry, file_name_for,

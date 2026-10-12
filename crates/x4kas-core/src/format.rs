@@ -55,6 +55,30 @@ pub fn format_usd(value: f64) -> String {
     format!("${value:.2}{suffix}")
 }
 
+/// Dollars to the cent with thousands separators (`$1,234.56`), for wallet amounts;
+/// a positive value under a cent shows as `<$0.01`.
+pub fn format_usd_exact(value: f64) -> String {
+    if value > 0.0 && value < 0.005 {
+        return "<$0.01".into();
+    }
+    let cents = (value.abs() * 100.0).round() as u64;
+    let sign = if value < 0.0 && cents > 0 { "-" } else { "" };
+    format!("{sign}${}.{:02}", format_number(cents / 100), cents % 100)
+}
+
+/// What `sompi` is worth at `price_usd` per KAS.
+pub fn sompi_to_usd(sompi: u64, price_usd: f64) -> f64 {
+    sompi as f64 / 100_000_000.0 * price_usd
+}
+
+/// The sompi a dollar amount buys at `price_usd` per KAS (`None` without a price or
+/// for a non-positive amount).
+pub fn usd_to_sompi(usd: f64, price_usd: f64) -> Option<u64> {
+    (price_usd > 0.0 && usd > 0.0 && usd.is_finite())
+        .then(|| (usd / price_usd * 100_000_000.0).round() as u64)
+        .filter(|s| *s > 0)
+}
+
 /// Sompi as KAS with a fixed number of decimals and thousands separators,
 /// e.g. `format_kas(1_234_567_800_000.0, 3)` → `"12,345.678"`.
 pub fn format_kas(sompi: f64, decimals: usize) -> String {
@@ -359,6 +383,17 @@ pub fn kaspa_stream_tx_url(txid: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usd_amounts() {
+        assert_eq!(format_usd_exact(1234.567), "$1,234.57");
+        assert_eq!(format_usd_exact(0.001), "<$0.01");
+        assert_eq!(format_usd_exact(0.0), "$0.00");
+        assert_eq!(sompi_to_usd(250_000_000, 0.1), 0.25);
+        assert_eq!(usd_to_sompi(0.25, 0.1), Some(250_000_000));
+        assert_eq!(usd_to_sompi(1.0, 0.0), None);
+        assert_eq!(usd_to_sompi(-1.0, 0.1), None);
+    }
 
     #[test]
     fn sizes() {

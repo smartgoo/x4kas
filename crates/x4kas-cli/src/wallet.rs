@@ -14,11 +14,13 @@ use tokio::sync::RwLock;
 
 use x4kas_core::app::App;
 use x4kas_core::controller::RemoteTarget;
-use x4kas_core::format::{format_sompi_exact, parse_kas_to_sompi};
+use x4kas_core::format::{
+    format_sompi_exact, format_usd_exact, parse_kas_to_sompi, sompi_to_usd, usd_to_sompi,
+};
 use x4kas_core::wallet::{
-    AccountView, Chain, CoinControl, CreateWallet, GAP_LIMIT, OpenWalletView, Outpoint, PaymentUri,
-    QrMatrix, Secret, SendDraft, SendTarget, WalletRegistry, address_groups, generate_mnemonic,
-    validate_mnemonic,
+    AccountView, Chain, CoinControl, CreateWallet, GAP_LIMIT, LabelKind, OpenWalletView, Outpoint,
+    PaymentUri, PskbDone, PskbSummary, QrMatrix, Secret, SendDraft, SendPreview, SendTarget,
+    UtxoRow, WalletRegistry, address_groups, generate_mnemonic, validate_mnemonic,
 };
 
 #[derive(Subcommand, Debug, Clone)]
@@ -82,6 +84,9 @@ pub enum WalletCommand {
     Balance {
         #[arg(long)]
         wallet: Option<String>,
+        /// With USD values (CoinGecko)
+        #[arg(long)]
+        usd: bool,
         #[arg(long, value_enum, default_value_t = Format::Table)]
         format: Format,
     },
@@ -123,6 +128,137 @@ pub enum WalletCommand {
         limit: u64,
         #[arg(long, value_enum, default_value_t = Format::Table)]
         format: Format,
+        /// The whole history as CSV (for accounting), labels included
+        #[arg(long, conflicts_with_all = ["format", "limit"])]
+        csv: bool,
+    },
+    /// Wallet labels for addresses, transactions and outputs, and BIP329 files
+    Label {
+        #[command(subcommand)]
+        cmd: LabelCommand,
+    },
+    /// Sign a message with an address's key, or verify a signature
+    Message {
+        #[command(subcommand)]
+        cmd: MessageCommand,
+    },
+    /// Offline signing: make an unsigned PSKB, sign it, broadcast it
+    Pskb {
+        #[command(subcommand)]
+        cmd: PskbCommand,
+    },
+    /// Replace an outgoing transaction still in the mempool with a higher fee (RBF)
+    SpeedUp {
+        #[command(flatten)]
+        target: Target,
+        txid: String,
+        /// Sompi per gram of mass; the node's priority rate doubled by default
+        #[arg(long)]
+        fee_rate: Option<f64>,
+        /// Don't ask for confirmation
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabelKindArg {
+    Address,
+    Tx,
+    Output,
+}
+
+impl From<LabelKindArg> for LabelKind {
+    fn from(k: LabelKindArg) -> Self {
+        match k {
+            LabelKindArg::Address => LabelKind::Address,
+            LabelKindArg::Tx => LabelKind::Transaction,
+            LabelKindArg::Output => LabelKind::Output,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum LabelCommand {
+    /// The wallet's labels
+    List {
+        #[arg(long)]
+        wallet: Option<String>,
+    },
+    /// Label an address, a transaction (its id) or an output (txid:index)
+    Set {
+        #[arg(long)]
+        wallet: Option<String>,
+        #[arg(value_enum)]
+        kind: LabelKindArg,
+        key: String,
+        label: String,
+    },
+    /// Remove a label
+    Rm {
+        #[arg(long)]
+        wallet: Option<String>,
+        #[arg(value_enum)]
+        kind: LabelKindArg,
+        key: String,
+    },
+    /// Apply a BIP329 file (Sparrow, Electrum…): labels, and freezes for outputs marked
+    /// unspendable
+    Import {
+        #[arg(long)]
+        wallet: Option<String>,
+        path: PathBuf,
+    },
+    /// Print the wallet's labels as BIP329 (JSON lines)
+    Export {
+        #[arg(long)]
+        wallet: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum MessageCommand {
+    /// Sign a message with the key of one of the account's addresses
+    Sign {
+        #[command(flatten)]
+        target: Target,
+        /// The address (the account's receive address by default)
+        #[arg(long)]
+        address: Option<String>,
+        message: String,
+    },
+    /// Check a signature against an address (no wallet needed)
+    Verify {
+        address: String,
+        signature: String,
+        message: String,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum PskbCommand {
+    /// Make the unsigned bundle of a send (a watch-only account can); printed to stdout
+    Create(SendArgs),
+    /// What a bundle does (a file, or - for stdin)
+    Show {
+        #[arg(long)]
+        wallet: Option<String>,
+        file: PathBuf,
+    },
+    /// Sign a bundle with an account's keys (no node needed); printed to stdout
+    Sign {
+        #[command(flatten)]
+        target: Target,
+        file: PathBuf,
+    },
+    /// Submit a signed bundle's transactions
+    Broadcast {
+        #[command(flatten)]
+        target: Target,
+        file: PathBuf,
+        /// Don't ask for confirmation
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -221,21 +357,44 @@ pub enum UtxoCommand {
         target: Target,
         #[arg(long, value_enum, default_value_t = Format::Table)]
         format: Format,
+        /// The order: newest (default), oldest, largest or smallest first
+        #[arg(long, value_enum, default_value_t = UtxoSortArg::Newest)]
+        sort: UtxoSortArg,
+        /// Only the UTXOs on this address
+        #[arg(long)]
+        address: Option<String>,
+        /// With their USD value (CoinGecko)
+        #[arg(long)]
+        usd: bool,
     },
     /// Freeze UTXOs: automatic selection won't spend them
     Freeze {
         #[command(flatten)]
         target: Target,
-        #[arg(required = true, value_name = "OUTPOINT")]
+        #[arg(value_name = "OUTPOINT", required_unless_present = "address")]
         outpoints: Vec<String>,
+        /// Every UTXO on this address
+        #[arg(long)]
+        address: Option<String>,
     },
     /// Unfreeze UTXOs
     Unfreeze {
         #[command(flatten)]
         target: Target,
-        #[arg(required = true, value_name = "OUTPOINT")]
+        #[arg(value_name = "OUTPOINT", required_unless_present = "address")]
         outpoints: Vec<String>,
+        /// Every UTXO on this address
+        #[arg(long)]
+        address: Option<String>,
     },
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UtxoSortArg {
+    Newest,
+    Oldest,
+    Largest,
+    Smallest,
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -284,6 +443,9 @@ pub struct SendArgs {
     /// A payload (hex) on the final transaction
     #[arg(long)]
     pub payload: Option<String>,
+    /// The amounts are in USD, converted at CoinGecko's price
+    #[arg(long)]
+    pub usd: bool,
     /// Don't ask for confirmation
     #[arg(long)]
     pub yes: bool,
@@ -730,10 +892,20 @@ async fn run_in(s: &Session, cmd: WalletCommand) -> Result<()> {
             gap_note(&acc);
             Ok(())
         }
-        WalletCommand::Balance { wallet, format } => {
+        WalletCommand::Balance {
+            wallet,
+            usd,
+            format,
+        } => {
             let (file, _) = s.open(wallet.as_deref(), true).await?;
             let view = s.view(&file).await?;
             backup_note(&view);
+            let price = if usd { Some(price_usd().await?) } else { None };
+            let fiat = |sompi: u64| {
+                price
+                    .map(|p| format!(" ({})", format_usd_exact(sompi_to_usd(sompi, p))))
+                    .unwrap_or_default()
+            };
             if format == Format::Json {
                 let rows: Vec<_> = view
                     .accounts
@@ -742,7 +914,8 @@ async fn run_in(s: &Session, cmd: WalletCommand) -> Result<()> {
                         let b = a.balance.unwrap_or_default();
                         json!({"account": a.id, "name": a.display_name(), "index": a.account_index,
                                "mature": b.mature, "pending": b.pending, "outgoing": b.outgoing,
-                               "receive_address": a.receive_address})
+                               "receive_address": a.receive_address,
+                               "mature_usd": price.map(|p| sompi_to_usd(b.mature, p))})
                     })
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&rows)?);
@@ -750,22 +923,37 @@ async fn run_in(s: &Session, cmd: WalletCommand) -> Result<()> {
                 for a in &view.accounts {
                     let b = a.balance.unwrap_or_default();
                     println!(
-                        "{} | {} KAS | pending {} | outgoing {} | {}",
+                        "{} | {} KAS{} | pending {} | outgoing {} | {}",
                         a.display_name(),
                         kas(b.mature),
+                        fiat(b.mature),
                         kas(b.pending),
                         kas(b.outgoing),
                         a.receive_address.as_deref().unwrap_or("—")
                     );
                 }
                 let t = view.total();
-                println!("total | {} KAS | pending {}", kas(t.mature), kas(t.pending));
+                println!(
+                    "total | {} KAS{} | pending {}",
+                    kas(t.mature),
+                    fiat(t.mature),
+                    kas(t.pending)
+                );
             }
             Ok(())
         }
         WalletCommand::Account { cmd } => account(s, cmd).await,
         WalletCommand::Address { cmd } => address(s, cmd).await,
         WalletCommand::Utxo { cmd } => utxo(s, cmd).await,
+        WalletCommand::Label { cmd } => label(s, cmd).await,
+        WalletCommand::Message { cmd } => message(s, cmd).await,
+        WalletCommand::Pskb { cmd } => pskb(s, cmd).await,
+        WalletCommand::SpeedUp {
+            target,
+            txid,
+            fee_rate,
+            yes,
+        } => speed_up(s, target, &txid, fee_rate, yes).await,
         WalletCommand::Send(args) => send(s, args).await,
         WalletCommand::Consolidate {
             target,
@@ -796,15 +984,21 @@ async fn run_in(s: &Session, cmd: WalletCommand) -> Result<()> {
             target,
             limit,
             format,
+            csv,
         } => {
             let (file, _) = s.open(target.wallet.as_deref(), false).await?;
             let acc = s.account(&file, target.account.as_deref()).await?;
+            if csv {
+                print!("{}", s.reg.history_csv(&file, &acc.id).await?);
+                return Ok(());
+            }
             let (rows, total) = s.reg.history(&file, &acc.id, 0, limit).await?;
             if format == Format::Json {
                 let rows: Vec<_> = rows
                     .iter()
                     .map(|r| json!({"txid": r.txid, "kind": r.kind.label(), "value": r.value, "fees": r.fees,
-                                    "block_daa_score": r.block_daa_score, "time_ms": r.time_ms, "addresses": r.addresses}))
+                                    "block_daa_score": r.block_daa_score, "time_ms": r.time_ms, "addresses": r.addresses,
+                                    "label": r.label}))
                     .collect();
                 println!(
                     "{}",
@@ -817,10 +1011,14 @@ async fn run_in(s: &Session, cmd: WalletCommand) -> Result<()> {
                         .map(x4kas_core::format::format_utc)
                         .unwrap_or_else(|| format!("DAA {}", r.block_daa_score));
                     println!(
-                        "{time} | {} | {} KAS | {}",
+                        "{time} | {} | {} KAS | {}{}",
                         r.kind.label(),
                         kas(r.value),
-                        r.txid
+                        r.txid,
+                        r.label
+                            .as_deref()
+                            .map(|l| format!(" | {l}"))
+                            .unwrap_or_default()
                     );
                 }
                 eprintln!("{} of {total} records", rows.len());
@@ -1033,35 +1231,64 @@ async fn address(s: &Session, cmd: AddressCommand) -> Result<()> {
 
 async fn utxo(s: &Session, cmd: UtxoCommand) -> Result<()> {
     match cmd {
-        UtxoCommand::List { target, format } => {
+        UtxoCommand::List {
+            target,
+            format,
+            sort,
+            address,
+            usd,
+        } => {
             let (file, _) = s.open(target.wallet.as_deref(), true).await?;
             let acc = s.account(&file, target.account.as_deref()).await?;
+            let daa = s.view(&file).await?.daa_score.unwrap_or(0);
+            let price = if usd { Some(price_usd().await?) } else { None };
+            let mut rows: Vec<&UtxoRow> = acc
+                .utxos
+                .iter()
+                .filter(|u| address.as_deref().is_none_or(|a| u.address == a.trim()))
+                .collect();
+            match sort {
+                UtxoSortArg::Newest => rows.sort_by_key(|a| std::cmp::Reverse(a.block_daa_score)),
+                UtxoSortArg::Oldest => rows.sort_by_key(|a| a.block_daa_score),
+                UtxoSortArg::Largest => rows.sort_by_key(|a| std::cmp::Reverse(a.amount)),
+                UtxoSortArg::Smallest => rows.sort_by_key(|a| a.amount),
+            }
             if format == Format::Json {
-                let rows: Vec<_> = acc
-                    .utxos
+                let rows: Vec<_> = rows
                     .iter()
                     .map(|u| json!({"outpoint": u.outpoint.to_string(), "address": u.address,
                                     "chain": u.chain.map(|(c, i)| format!("{} {i}", c.label())),
                                     "amount": u.amount, "block_daa_score": u.block_daa_score,
-                                    "coinbase": u.is_coinbase, "state": u.state.label(), "frozen": u.frozen}))
+                                    "confirmations": daa.saturating_sub(u.block_daa_score),
+                                    "coinbase": u.is_coinbase, "state": u.state.label(), "frozen": u.frozen,
+                                    "label": u.label, "usd": price.map(|p| sompi_to_usd(u.amount, p))}))
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&rows)?);
             } else {
-                for u in &acc.utxos {
+                for u in &rows {
                     println!(
-                        "{} | {} KAS | {}{} | {} | {}",
+                        "{} | {} KAS{} | {}{} | {} confirmations | {} | {}{}",
                         u.outpoint,
                         kas(u.amount),
+                        price
+                            .map(|p| format!(" ({})", format_usd_exact(sompi_to_usd(u.amount, p))))
+                            .unwrap_or_default(),
                         u.state.label(),
                         if u.frozen { " | frozen" } else { "" },
+                        daa.saturating_sub(u.block_daa_score),
                         u.chain
                             .map(|(c, i)| format!("{} {i}", c.label()))
                             .unwrap_or_default(),
-                        u.address
+                        u.address,
+                        u.label
+                            .as_deref()
+                            .map(|l| format!(" | {l}"))
+                            .unwrap_or_default()
                     );
                 }
                 eprintln!(
-                    "{} UTXOs{}",
+                    "{} of {} UTXOs{}",
+                    rows.len(),
                     acc.utxos.len(),
                     if acc.utxos_truncated {
                         " (truncated)"
@@ -1072,15 +1299,41 @@ async fn utxo(s: &Session, cmd: UtxoCommand) -> Result<()> {
             }
             Ok(())
         }
-        UtxoCommand::Freeze { target, outpoints } => freeze(s, target, outpoints, true).await,
-        UtxoCommand::Unfreeze { target, outpoints } => freeze(s, target, outpoints, false).await,
+        UtxoCommand::Freeze {
+            target,
+            outpoints,
+            address,
+        } => freeze(s, target, outpoints, address, true).await,
+        UtxoCommand::Unfreeze {
+            target,
+            outpoints,
+            address,
+        } => freeze(s, target, outpoints, address, false).await,
     }
 }
 
-async fn freeze(s: &Session, target: Target, outpoints: Vec<String>, frozen: bool) -> Result<()> {
-    let outpoints = parse_outpoints(&outpoints)?;
-    let (file, _) = s.open(target.wallet.as_deref(), false).await?;
+async fn freeze(
+    s: &Session,
+    target: Target,
+    outpoints: Vec<String>,
+    address: Option<String>,
+    frozen: bool,
+) -> Result<()> {
+    let mut outpoints = parse_outpoints(&outpoints)?;
+    // An address's UTXOs come from the node.
+    let (file, _) = s.open(target.wallet.as_deref(), address.is_some()).await?;
     let acc = s.account(&file, target.account.as_deref()).await?;
+    if let Some(a) = &address {
+        outpoints.extend(
+            acc.utxos
+                .iter()
+                .filter(|u| u.address == a.trim())
+                .map(|u| u.outpoint.clone()),
+        );
+        if outpoints.is_empty() {
+            bail!("{a} holds no UTXOs of this account");
+        }
+    }
     let n = outpoints.len();
     s.reg.set_frozen(&file, &acc.id, outpoints, frozen).await?;
     eprintln!(
@@ -1095,8 +1348,49 @@ async fn send(s: &Session, args: SendArgs) -> Result<()> {
     let (file, secret) = s.open(args.target.wallet.as_deref(), true).await?;
     let acc = s.account(&file, args.target.account.as_deref()).await?;
     if acc.watch_only {
-        bail!("a watch-only account can't send");
+        bail!("a watch-only account can't send: make a PSKB with `x4kas-cli wallet pskb create`");
     }
+    let draft = draft(s, &acc, &args).await?;
+    execute(s, &file, &acc, draft, secret, args.yes).await
+}
+
+/// An amount argument in KAS, or in USD with `--usd`.
+fn amount_arg(text: &str, price: Option<f64>) -> Result<u64> {
+    match price {
+        None => parse_amount(text),
+        Some(p) => {
+            let usd: f64 = text
+                .trim()
+                .trim_start_matches('$')
+                .replace(',', "")
+                .parse()
+                .map_err(|_| anyhow!("`{text}` isn't a USD amount"))?;
+            let sompi = usd_to_sompi(usd, p)
+                .ok_or_else(|| anyhow!("`{text}`: the amount must be positive"))?;
+            eprintln!(
+                "${usd} is {} KAS at {} per KAS",
+                kas(sompi),
+                format_usd_exact(p)
+            );
+            Ok(sompi)
+        }
+    }
+}
+
+/// The CoinGecko price, or why not.
+async fn price_usd() -> Result<f64> {
+    x4kas_core::rpc::market::fetch_price_usd()
+        .await
+        .map_err(|e| anyhow!("no USD price from CoinGecko: {e:#}"))
+}
+
+/// The draft of a send's arguments.
+async fn draft(s: &Session, acc: &AccountView, args: &SendArgs) -> Result<SendDraft> {
+    let price = if args.usd {
+        Some(price_usd().await?)
+    } else {
+        None
+    };
     let link = PaymentUri::parse(&args.address)?;
     if let Some(m) = &link.message {
         eprintln!("payment link message: {m}");
@@ -1118,9 +1412,15 @@ async fn send(s: &Session, args: SendArgs) -> Result<()> {
         }
         SendTarget::Max(link.address.clone())
     } else {
-        let mut outputs = vec![(link.address.clone(), parse_amount(&amount)?)];
+        // A link's amount is in KAS; a typed one follows --usd.
+        let first = if args.amount.is_none() {
+            parse_amount(&amount)?
+        } else {
+            amount_arg(&amount, price)?
+        };
+        let mut outputs = vec![(link.address.clone(), first)];
         for pair in args.more.chunks(2) {
-            outputs.push((pair[0].clone(), parse_amount(&pair[1])?));
+            outputs.push((pair[0].clone(), amount_arg(&pair[1], price)?));
         }
         SendTarget::Outputs(outputs)
     };
@@ -1135,15 +1435,14 @@ async fn send(s: &Session, args: SendArgs) -> Result<()> {
     };
     let rates = s.reg.fee_rates().await.ok();
     let (fee_rate, priority_fee) = fee_rate(&args.fees, rates)?;
-    let draft = SendDraft {
+    Ok(SendDraft {
         account: acc.id.clone(),
         target,
         fee_rate,
         priority_fee,
         payload,
         coins,
-    };
-    execute(s, &file, &acc, draft, secret, args.yes).await
+    })
 }
 
 fn decode_hex(s: &str) -> Result<Vec<u8>> {
@@ -1167,6 +1466,32 @@ async fn execute(
     yes: bool,
 ) -> Result<()> {
     let preview = s.reg.estimate(file, &draft).await?;
+    print_preview(file, acc, &draft, &preview);
+    if !yes && !confirm("Send?")? {
+        bail!("cancelled");
+    }
+    let view = s.view(file).await?;
+    let has_passphrase = acc
+        .key_id
+        .as_ref()
+        .and_then(|k| view.keys.iter().find(|kv| &kv.id == k))
+        .is_some_and(|k| k.has_passphrase);
+    let pass = passphrase(has_passphrase)?;
+    let (txids, fees, _) = s.reg.send(file, &draft, &preview, secret, pass).await?;
+    for t in &txids {
+        println!("{t}");
+    }
+    eprintln!(
+        "submitted {} transaction{}, fees {} KAS",
+        txids.len(),
+        if txids.len() == 1 { "" } else { "s" },
+        kas(fees)
+    );
+    Ok(())
+}
+
+/// What a send does, on stderr.
+fn print_preview(file: &str, acc: &AccountView, draft: &SendDraft, preview: &SendPreview) {
     eprintln!("from      {} ({file})", acc.display_name());
     match &draft.target {
         SendTarget::Outputs(o) => {
@@ -1201,27 +1526,11 @@ async fn execute(
     for w in &preview.warnings {
         eprintln!("warning   {}", w.text());
     }
-    if !yes && !confirm("Send?")? {
-        bail!("cancelled");
+    if let Some(r) = &preview.privacy {
+        for (warn, line) in r.lines() {
+            eprintln!("{}   {line}", if warn { "privacy" } else { "       " });
+        }
     }
-    let view = s.view(file).await?;
-    let has_passphrase = acc
-        .key_id
-        .as_ref()
-        .and_then(|k| view.keys.iter().find(|kv| &kv.id == k))
-        .is_some_and(|k| k.has_passphrase);
-    let pass = passphrase(has_passphrase)?;
-    let (txids, fees, _) = s.reg.send(file, &draft, &preview, secret, pass).await?;
-    for t in &txids {
-        println!("{t}");
-    }
-    eprintln!(
-        "submitted {} transaction{}, fees {} KAS",
-        txids.len(),
-        if txids.len() == 1 { "" } else { "s" },
-        kas(fees)
-    );
-    Ok(())
 }
 
 /// A note on stderr for keys whose recovery phrase isn't backed up.
@@ -1245,4 +1554,231 @@ fn gap_note(acc: &AccountView) {
             acc.receive_gap
         );
     }
+}
+
+async fn label(s: &Session, cmd: LabelCommand) -> Result<()> {
+    match cmd {
+        LabelCommand::List { wallet } => {
+            let (file, _) = s.open(wallet.as_deref(), false).await?;
+            let labels = s.view(&file).await?.labels;
+            for (kind, map) in [
+                ("address", &labels.addresses),
+                ("tx", &labels.transactions),
+                ("output", &labels.outputs),
+            ] {
+                for (key, label) in map {
+                    println!("{kind} | {key} | {label}");
+                }
+            }
+            Ok(())
+        }
+        LabelCommand::Set {
+            wallet,
+            kind,
+            key,
+            label,
+        } => {
+            let (file, _) = s.open(wallet.as_deref(), false).await?;
+            s.reg.set_label(&file, kind.into(), &key, &label).await
+        }
+        LabelCommand::Rm { wallet, kind, key } => {
+            let (file, _) = s.open(wallet.as_deref(), false).await?;
+            s.reg.set_label(&file, kind.into(), &key, "").await
+        }
+        LabelCommand::Import { wallet, path } => {
+            // Freezes need the accounts' UTXOs, from the node.
+            let (file, _) = s.open(wallet.as_deref(), true).await?;
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+            eprintln!("{}", s.reg.import_bip329(&file, &text).await?);
+            Ok(())
+        }
+        LabelCommand::Export { wallet } => {
+            let (file, _) = s.open(wallet.as_deref(), false).await?;
+            print!("{}", s.reg.export_bip329(&file).await?);
+            Ok(())
+        }
+    }
+}
+
+async fn message(s: &Session, cmd: MessageCommand) -> Result<()> {
+    match cmd {
+        MessageCommand::Sign {
+            target,
+            address,
+            message,
+        } => {
+            let (file, secret) = s.open(target.wallet.as_deref(), false).await?;
+            let acc = s.account(&file, target.account.as_deref()).await?;
+            let address = match address.or(acc.receive_address.clone()) {
+                Some(a) => a,
+                None => bail!("this account has no address to sign with"),
+            };
+            let pass = passphrase(needs_passphrase(s, &file, &acc).await?)?;
+            let sig = s
+                .reg
+                .sign_message(&file, &acc.id, &address, &message, secret, pass)
+                .await?;
+            eprintln!("signed with {address}");
+            println!("{sig}");
+            Ok(())
+        }
+        MessageCommand::Verify {
+            address,
+            signature,
+            message,
+        } => {
+            if x4kas_core::wallet::message::verify(&address, &message, &signature)? {
+                println!("valid");
+                Ok(())
+            } else {
+                bail!("the signature isn't valid for this address and message")
+            }
+        }
+    }
+}
+
+/// Whether an account's key needs its BIP39 passphrase.
+async fn needs_passphrase(s: &Session, file: &str, acc: &AccountView) -> Result<bool> {
+    let view = s.view(file).await?;
+    Ok(acc
+        .key_id
+        .as_ref()
+        .and_then(|k| view.keys.iter().find(|kv| &kv.id == k))
+        .is_some_and(|k| k.has_passphrase))
+}
+
+/// A bundle's text from a file, or stdin for `-`.
+fn read_bundle(path: &std::path::Path) -> Result<String> {
+    if path.as_os_str() == "-" {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+        Ok(text)
+    } else {
+        std::fs::read_to_string(path).map_err(|e| anyhow!("{}: {e}", path.display()))
+    }
+}
+
+fn print_bundle_summary(s: &PskbSummary) {
+    eprintln!(
+        "bundle    {} transaction{} | {} inputs ({} signed) | {} KAS in",
+        s.transactions,
+        if s.transactions == 1 { "" } else { "s" },
+        s.inputs,
+        s.signed_inputs,
+        kas(s.input_total)
+    );
+    for (a, v) in &s.outputs {
+        eprintln!("pays      {a} | {} KAS", kas(*v));
+    }
+    eprintln!("fees      {} KAS", kas(s.fees));
+}
+
+fn bundle_of(done: PskbDone) -> Result<(String, PskbSummary)> {
+    match done {
+        PskbDone::Bundle { text, summary } => Ok((text, summary)),
+        PskbDone::Broadcast { .. } => bail!("not a bundle"),
+    }
+}
+
+async fn pskb(s: &Session, cmd: PskbCommand) -> Result<()> {
+    match cmd {
+        PskbCommand::Create(args) => {
+            let (file, _) = s.open(args.target.wallet.as_deref(), true).await?;
+            let acc = s.account(&file, args.target.account.as_deref()).await?;
+            let draft = draft(s, &acc, &args).await?;
+            let preview = s.reg.estimate(&file, &draft).await?;
+            print_preview(&file, &acc, &draft, &preview);
+            let (text, _) = bundle_of(s.reg.pskb_create(&file, &draft, &preview).await?)?;
+            println!("{text}");
+            eprintln!(
+                "unsigned: sign it with `x4kas-cli wallet pskb sign <file>` where the key is"
+            );
+            Ok(())
+        }
+        PskbCommand::Show { wallet, file: path } => {
+            let text = read_bundle(&path)?;
+            let (file, _) = s.open(wallet.as_deref(), false).await?;
+            let (_, summary) = bundle_of(s.reg.pskb_read(&file, &text)?)?;
+            print_bundle_summary(&summary);
+            println!(
+                "{}",
+                if summary.is_signed() {
+                    "signed"
+                } else {
+                    "unsigned"
+                }
+            );
+            Ok(())
+        }
+        PskbCommand::Sign { target, file: path } => {
+            let text = read_bundle(&path)?;
+            let (file, secret) = s.open(target.wallet.as_deref(), false).await?;
+            let acc = s.account(&file, target.account.as_deref()).await?;
+            let (_, summary) = bundle_of(s.reg.pskb_read(&file, &text)?)?;
+            print_bundle_summary(&summary);
+            let pass = passphrase(needs_passphrase(s, &file, &acc).await?)?;
+            let (signed, summary) =
+                bundle_of(s.reg.pskb_sign(&file, &acc.id, &text, secret, pass).await?)?;
+            println!("{signed}");
+            eprintln!(
+                "signed {} of {} inputs",
+                summary.signed_inputs, summary.inputs
+            );
+            Ok(())
+        }
+        PskbCommand::Broadcast {
+            target,
+            file: path,
+            yes,
+        } => {
+            let text = read_bundle(&path)?;
+            let (file, _) = s.open(target.wallet.as_deref(), true).await?;
+            let acc = s.account(&file, target.account.as_deref()).await?;
+            let (_, summary) = bundle_of(s.reg.pskb_read(&file, &text)?)?;
+            print_bundle_summary(&summary);
+            if !yes && !confirm("Broadcast?")? {
+                bail!("cancelled");
+            }
+            match s.reg.pskb_broadcast(&file, &acc.id, &text).await? {
+                PskbDone::Broadcast { txids } => {
+                    for t in txids {
+                        println!("{t}");
+                    }
+                    Ok(())
+                }
+                PskbDone::Bundle { .. } => bail!("nothing was broadcast"),
+            }
+        }
+    }
+}
+
+async fn speed_up(
+    s: &Session,
+    target: Target,
+    txid: &str,
+    fee_rate: Option<f64>,
+    yes: bool,
+) -> Result<()> {
+    let (file, secret) = s.open(target.wallet.as_deref(), true).await?;
+    let acc = s.account(&file, target.account.as_deref()).await?;
+    let rate = match fee_rate {
+        Some(r) => r,
+        None => s.reg.fee_rates().await?.priority.max(1.0) * 2.0,
+    };
+    let (old, new, _) = s.reg.speed_up(&file, &acc.id, txid, rate, None).await?;
+    eprintln!("fee rate  {rate:.2} sompi/gram");
+    eprintln!("fees      {} KAS now, {} KAS after", kas(old), kas(new));
+    if !yes && !confirm("Replace it?")? {
+        bail!("cancelled");
+    }
+    let pass = passphrase(needs_passphrase(s, &file, &acc).await?)?;
+    let (_, _, replaced) = s
+        .reg
+        .speed_up(&file, &acc.id, txid, rate, Some((secret, pass)))
+        .await?;
+    if let Some(t) = replaced {
+        println!("{t}");
+    }
+    Ok(())
 }

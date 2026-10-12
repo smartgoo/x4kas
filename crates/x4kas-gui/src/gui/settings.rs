@@ -459,6 +459,8 @@ impl SettingsPage {
             .labels
             .all()
             .into_iter()
+            // Open wallets' addresses are labelled in the Wallet tab.
+            .filter(|(_, label)| label.source != LabelSource::Wallet)
             .map(|(address, label)| LabelRow {
                 address: address.to_string(),
                 name: label.name.clone(),

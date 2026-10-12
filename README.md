@@ -115,6 +115,11 @@ x4kas-cli --url ws://127.0.0.1:17110 wallet utxo list
 x4kas-cli --url ws://127.0.0.1:17110 wallet send kaspa:qq... 12.5 --utxo <txid>:0
 x4kas-cli wallet receive --amount 5 --qr      # a payment link and its QR code
 x4kas-cli wallet backup                       # show the recovery phrase, confirm it
+x4kas-cli wallet label import sparrow-labels.jsonl   # BIP329 labels
+x4kas-cli wallet pskb create kaspa:qq... 10 > unsigned.pskb   # watch-only: sign elsewhere
+x4kas-cli wallet pskb sign unsigned.pskb > signed.pskb        # on the offline machine
+x4kas-cli wallet speed-up <txid> --fee-rate 5                 # replace a stuck transaction
+x4kas-cli wallet message sign "I own this address"
 
 # Logs
 x4kas-cli logs settings --level debug
@@ -132,6 +137,10 @@ Wallets are rusty-kaspa wallet SDK files (the format kaspa-ng and kaspa-cli use)
 - **Before sending:** the confirmation shows each destination in groups of four characters and warns about an address of your own wallet, one never paid before, a send taking half the balance or more, and fees of 5% of the amount or more.
 - **Receiving:** the receive card makes a `kaspa:` payment link with an amount and its QR code, and warns once more than 20 unused receive addresses in a row would hide funds from other wallets restoring the words. A payment link pasted into Send fills the address and the amount.
 - **Privacy:** through the public resolver, a node someone else runs sees every address of your open wallets. Use your own node with `--utxoindex`.
+- **Labels:** label your addresses, transactions and UTXOs; they show as "Wallet / Account" across the app while the wallet is open, and import and export as BIP329 (Sparrow, Electrum). Labels are kept beside the wallet file, not encrypted.
+- **Before sending:** a privacy check shows which of your addresses the send links together and whether its change output stands out, using x4kas's own clustering heuristics.
+- **Offline signing:** a watch-only account makes an unsigned PSKB, a wallet with the key signs it offline, and a connected one broadcasts it.
+- **Also:** USD values and amounts typed in USD (CoinGecko), speeding up a stuck transaction (replace by fee), message signing and verification, history export to CSV, and a UTXO list you can filter and sort, with ages, and freeze by address.
 
 ## Logs
 
@@ -142,7 +151,7 @@ The GUI writes a log file per day to `~/.x4kas/logs/` (`x4kas.<date>.log`, the l
 - Historical charts for data
 - Embedded Kaspa node
 - Analysis against local node's RocksDB instance
-- Wallet: multisig accounts, PSKB signing, message signing
+- Wallet: multisig accounts, hardware wallets
 - Full support for KCCs
 - SilverScript/Argent (no idea what this looks like yet but needs to be on roadmap :) )
 - Ecosystem integrations (Name services, messaging, etc)

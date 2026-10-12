@@ -12,6 +12,7 @@ Notable changes to x4kas. The format follows [Keep a Changelog](https://keepacha
 - The index records the stretches it skipped, and queries over them say so.
 - Logging with configurable levels, to rolling files for the GUI and stderr for the CLI.
 - A Health page with live logs, log file search and resource charts, opened from the top bar.
+- HD wallets with accounts, address scanning, a UTXO view and coin control, in the GUI and the CLI.
 
 ### Fixed
 

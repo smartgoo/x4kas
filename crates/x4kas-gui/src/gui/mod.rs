@@ -24,6 +24,7 @@ mod settings;
 mod terminal;
 mod theme;
 mod toasts;
+mod wallet;
 mod widgets;
 
 use std::sync::Arc;
@@ -46,6 +47,7 @@ use sankey::SankeyWindowUi;
 use settings::SettingsPage;
 use terminal::TerminalPane;
 use toasts::Toasts;
+use wallet::WalletTab;
 use widgets::kv;
 use x4kas_core::app::{
     ActiveConnection, App, ChainPhase, ConnectionStatus, HealthIssue, Severity, StartPoint, Tab,
@@ -180,6 +182,8 @@ enum EscTarget {
     Flows,
     /// The Query tab's save dialog.
     QueryDialog,
+    /// A Wallet tab dialog (open, create, send…).
+    WalletDialog,
     /// The Settings page's reset confirmation.
     SettingsDialog,
     Pane,
@@ -260,6 +264,7 @@ struct GuiApp {
     dialogs: dialogs::Dialogs,
     toasts: Toasts,
     query: QueryTab,
+    wallet: WalletTab,
 }
 
 impl GuiApp {
@@ -311,6 +316,7 @@ impl GuiApp {
             dialogs: dialogs::Dialogs::default(),
             toasts: Toasts::default(),
             query,
+            wallet: WalletTab::default(),
         }
     }
 
@@ -365,6 +371,7 @@ impl GuiApp {
             || app.address.flows.open
             || self.query.modal_open()
             || self.settings.modal_open()
+            || self.wallet.modal_open()
     }
 
     /// What this frame's Esc closes, if anything.
@@ -384,6 +391,8 @@ impl GuiApp {
             Some(EscTarget::Flows)
         } else if self.query.modal_open() {
             Some(EscTarget::QueryDialog)
+        } else if self.wallet.modal_open() {
+            Some(EscTarget::WalletDialog)
         } else if self.page == Some(Page::Settings) && self.settings.modal_open() {
             Some(EscTarget::SettingsDialog)
         } else if app.explorer.pane.is_some() {
@@ -573,6 +582,12 @@ impl GuiApp {
                 Tab::Monitoring => self.monitoring.show(ui, &mut app, &self.cmd_tx),
                 Tab::Mempool => mempool::show(ui, &app),
                 Tab::RpcExplorer => rpc_explorer::show(ui, &mut app, &self.cmd_tx),
+                Tab::Wallet => self.wallet.show(
+                    ui,
+                    &mut app,
+                    &self.cmd_tx,
+                    esc == Some(EscTarget::WalletDialog),
+                ),
             }
         });
         // Label edits from any address widget (chip, right-click menu, Settings).
@@ -713,13 +728,14 @@ fn handle_shortcuts(
     explorer: &mut ExplorerUi,
     modal_open: bool,
 ) {
-    const TAB_KEYS: [Key; 6] = [
+    const TAB_KEYS: [Key; 7] = [
         Key::Num1,
         Key::Num2,
         Key::Num3,
         Key::Num4,
         Key::Num5,
         Key::Num6,
+        Key::Num7,
     ];
 
     // Works even while the terminal or a text field has focus.

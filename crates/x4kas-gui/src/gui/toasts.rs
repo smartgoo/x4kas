@@ -13,6 +13,7 @@ use x4kas_core::app::App;
 use x4kas_core::index::hex;
 use x4kas_core::query::exec::Cell;
 use x4kas_core::query::watch::QueryEvent;
+use x4kas_core::wallet::WalletNotice;
 use x4kas_core::watch::AddressEvent;
 
 const LIFETIME: Duration = Duration::from_secs(12);
@@ -22,6 +23,7 @@ const WIDTH: f32 = 360.0;
 enum Toast {
     Watch(AddressEvent),
     Query(QueryEvent),
+    Wallet(WalletNotice),
 }
 
 #[derive(Default)]
@@ -32,6 +34,8 @@ pub struct Toasts {
     seen: u64,
     /// `QueryState::events_raised` as of the last frame.
     seen_query: u64,
+    /// `WalletsState::notice_seq` as of the last frame.
+    seen_wallet: u64,
 }
 
 impl Toasts {
@@ -62,6 +66,15 @@ impl Toasts {
                 self.items.push((Toast::Query(event.clone()), now));
             }
         }
+        for notice in app
+            .wallets
+            .notices
+            .iter()
+            .filter(|n| n.seq > self.seen_wallet)
+        {
+            self.items.push((Toast::Wallet(notice.clone()), now));
+        }
+        self.seen_wallet = app.wallets.notice_seq;
         self.items
             .retain(|(_, at)| now.duration_since(*at) < LIFETIME);
         if self.items.len() > MAX_SHOWN {
@@ -108,6 +121,18 @@ impl Toasts {
                                     address(ui, &event.address);
                                     for message in &event.alerts {
                                         ui.label(message);
+                                    }
+                                }
+                                Toast::Wallet(notice) => {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("◆").color(theme::ACCENT));
+                                        ui.label(
+                                            RichText::new(&notice.text).color(theme::TEXT_BRIGHT),
+                                        );
+                                        dismiss_button(ui, i, &mut dismissed);
+                                    });
+                                    if let Some(txid) = &notice.txid {
+                                        transaction_id(ui, txid);
                                     }
                                 }
                                 Toast::Query(event) => {

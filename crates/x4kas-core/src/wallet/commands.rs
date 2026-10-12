@@ -1,0 +1,497 @@
+//! The frontends' wallet requests (`UiCommand::Wallet`) and how the controller runs
+//! them: each in a task of its own, the outcome written into `App.wallets`. Secrets
+//! travel as the SDK's [`Secret`] (zeroized on drop) and never show in `Debug`.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use tokio::sync::RwLock;
+
+use super::service::{CreateWallet, SendDraft, WalletRegistry};
+use super::state::*;
+use super::{Secret, generate_mnemonic};
+use crate::app::App;
+
+pub enum WalletCommand {
+    /// List the wallet files again.
+    RefreshFiles,
+    /// Make a mnemonic for the create wizard (`App.wallets.generated_mnemonic`).
+    GenerateMnemonic {
+        request: u64,
+        words: u8,
+    },
+    /// Look for a mnemonic's funded BIP44 accounts (`App.wallets.discovery`).
+    Discover {
+        request: u64,
+        mnemonic: Secret,
+        passphrase: Option<Secret>,
+    },
+    Create(CreateWallet),
+    /// Copy a `.wallet` file (kaspa-ng, kaspa-cli) into the wallets folder.
+    ImportFile(PathBuf),
+    Open {
+        file: String,
+        secret: Secret,
+    },
+    Close(String),
+    Rename {
+        file: String,
+        title: String,
+        secret: Secret,
+    },
+    ChangeSecret {
+        file: String,
+        old: Secret,
+        new: Secret,
+    },
+    /// Move a closed wallet's file to the trash folder beside it.
+    Delete(String),
+    AddKey {
+        file: String,
+        wallet_secret: Secret,
+        mnemonic: Secret,
+        passphrase: Option<Secret>,
+        name: Option<String>,
+        accounts: u32,
+    },
+    CreateAccount {
+        file: String,
+        wallet_secret: Secret,
+        key_id: String,
+        passphrase: Option<Secret>,
+        name: Option<String>,
+        index: Option<u64>,
+    },
+    ImportXpub {
+        file: String,
+        wallet_secret: Secret,
+        name: Option<String>,
+        xpub: String,
+    },
+    RenameAccount {
+        file: String,
+        account: String,
+        name: Option<String>,
+        secret: Secret,
+    },
+    NewAddress {
+        file: String,
+        account: String,
+        chain: Chain,
+    },
+    Rescan {
+        file: String,
+        account: String,
+        window: Option<usize>,
+        depth: Option<u32>,
+    },
+    Freeze {
+        file: String,
+        account: String,
+        outpoints: Vec<Outpoint>,
+        frozen: bool,
+    },
+    /// Preview a draft (`App.wallets.send`); a later estimate makes an earlier one stale.
+    Estimate {
+        file: String,
+        draft: SendDraft,
+        generation: u64,
+    },
+    Send {
+        file: String,
+        draft: SendDraft,
+        wallet_secret: Secret,
+        payment_secret: Option<Secret>,
+    },
+    History {
+        file: String,
+        account: String,
+        start: u64,
+        count: u64,
+    },
+    FeeRates,
+}
+
+impl WalletCommand {
+    /// The command's name, for the log.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            WalletCommand::RefreshFiles => "RefreshFiles",
+            WalletCommand::GenerateMnemonic { .. } => "GenerateMnemonic",
+            WalletCommand::Discover { .. } => "Discover",
+            WalletCommand::Create(_) => "Create",
+            WalletCommand::ImportFile(_) => "ImportFile",
+            WalletCommand::Open { .. } => "Open",
+            WalletCommand::Close(_) => "Close",
+            WalletCommand::Rename { .. } => "Rename",
+            WalletCommand::ChangeSecret { .. } => "ChangeSecret",
+            WalletCommand::Delete(_) => "Delete",
+            WalletCommand::AddKey { .. } => "AddKey",
+            WalletCommand::CreateAccount { .. } => "CreateAccount",
+            WalletCommand::ImportXpub { .. } => "ImportXpub",
+            WalletCommand::RenameAccount { .. } => "RenameAccount",
+            WalletCommand::NewAddress { .. } => "NewAddress",
+            WalletCommand::Rescan { .. } => "Rescan",
+            WalletCommand::Freeze { .. } => "Freeze",
+            WalletCommand::Estimate { .. } => "Estimate",
+            WalletCommand::Send { .. } => "Send",
+            WalletCommand::History { .. } => "History",
+            WalletCommand::FeeRates => "FeeRates",
+        }
+    }
+}
+
+/// Only the command's name: its fields hold secrets, addresses and outpoints.
+impl std::fmt::Debug for WalletCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "WalletCommand::{}", self.kind())
+    }
+}
+
+/// The latest estimate per wallet, so a slow one doesn't overwrite a newer one.
+#[derive(Default)]
+pub struct EstimateGenerations(std::sync::Mutex<std::collections::HashMap<String, u64>>);
+
+impl EstimateGenerations {
+    fn set(&self, file: &str, generation: u64) {
+        self.0.lock().unwrap().insert(file.to_string(), generation);
+    }
+    fn is_current(&self, file: &str, generation: u64) -> bool {
+        self.0.lock().unwrap().get(file) == Some(&generation)
+    }
+}
+
+async fn fail(app: &Arc<RwLock<App>>, what: &str, e: anyhow::Error) {
+    tracing::warn!("wallet: {what}: {e:#}");
+    let mut app = app.write().await;
+    app.wallets.error = Some(format!("{what}: {e:#}"));
+    app.mark_dirty();
+}
+
+async fn done(app: &Arc<RwLock<App>>, notice: impl Into<String>) {
+    let mut app = app.write().await;
+    app.wallets.notice = Some(notice.into());
+    app.wallets.error = None;
+    app.mark_dirty();
+}
+
+async fn busy(app: &Arc<RwLock<App>>, file: &str, what: Option<&str>) {
+    let mut app = app.write().await;
+    match what {
+        Some(w) => app.wallets.busy.insert(file.to_string(), w.to_string()),
+        None => app.wallets.busy.remove(file),
+    };
+    app.mark_dirty();
+}
+
+/// Run one command to the end, writing its outcome into `app.wallets`.
+pub async fn run(
+    reg: Arc<WalletRegistry>,
+    app: Arc<RwLock<App>>,
+    estimates: Arc<EstimateGenerations>,
+    cmd: WalletCommand,
+) {
+    match cmd {
+        WalletCommand::RefreshFiles => reg.refresh_files().await,
+        WalletCommand::GenerateMnemonic { request, words } => match generate_mnemonic(words) {
+            Ok(phrase) => {
+                let mut app = app.write().await;
+                app.wallets.generated_mnemonic = Some(GeneratedMnemonic { request, phrase });
+                app.mark_dirty();
+            }
+            Err(e) => fail(&app, "Couldn't make a mnemonic", e).await,
+        },
+        WalletCommand::Discover {
+            request,
+            mnemonic,
+            passphrase,
+        } => {
+            busy(&app, "", Some("Looking for accounts…")).await;
+            let result = reg.discover(mnemonic, passphrase, 20, 5).await;
+            busy(&app, "", None).await;
+            let mut app = app.write().await;
+            app.wallets.discovery = Some(match result {
+                Ok(last) => DiscoveryResult {
+                    request,
+                    last_account_index: Some(last as u64),
+                    error: None,
+                },
+                Err(e) => DiscoveryResult {
+                    request,
+                    last_account_index: None,
+                    error: Some(format!("{e:#}")),
+                },
+            });
+            app.mark_dirty();
+        }
+        WalletCommand::Create(args) => {
+            let title = args.title.clone();
+            busy(&app, "", Some("Creating the wallet…")).await;
+            let result = reg.create(args).await;
+            busy(&app, "", None).await;
+            match result {
+                Ok(_) => done(&app, format!("Created the wallet “{title}”")).await,
+                Err(e) => fail(&app, "Couldn't create the wallet", e).await,
+            }
+        }
+        WalletCommand::ImportFile(path) => match reg.import_file(&path).await {
+            Ok(file) => {
+                done(
+                    &app,
+                    format!("Imported `{file}`: open it with its password"),
+                )
+                .await
+            }
+            Err(e) => fail(&app, "Couldn't import the wallet file", e).await,
+        },
+        WalletCommand::Open { file, secret } => {
+            busy(&app, &file, Some("Opening…")).await;
+            let result = reg.open(&file, secret).await;
+            busy(&app, &file, None).await;
+            match result {
+                Ok(()) => done(&app, format!("Opened `{file}`")).await,
+                Err(e) => fail(&app, &format!("Couldn't open `{file}`"), e).await,
+            }
+        }
+        WalletCommand::Close(file) => {
+            if let Err(e) = reg.close(&file).await {
+                fail(&app, "Closing the wallet", e).await;
+            }
+        }
+        WalletCommand::Rename {
+            file,
+            title,
+            secret,
+        } => match reg.rename_wallet(&file, &title, secret).await {
+            Ok(()) => done(&app, "Renamed the wallet").await,
+            Err(e) => fail(&app, "Couldn't rename the wallet", e).await,
+        },
+        WalletCommand::ChangeSecret { file, old, new } => {
+            match reg.change_secret(&file, old, new).await {
+                Ok(()) => done(&app, "Changed the wallet password").await,
+                Err(e) => fail(&app, "Couldn't change the password", e).await,
+            }
+        }
+        WalletCommand::Delete(file) => match reg.delete(&file).await {
+            Ok(()) => {
+                done(
+                    &app,
+                    format!("Moved `{file}` to the wallets folder's trash"),
+                )
+                .await
+            }
+            Err(e) => fail(&app, "Couldn't delete the wallet", e).await,
+        },
+        WalletCommand::AddKey {
+            file,
+            wallet_secret,
+            mnemonic,
+            passphrase,
+            name,
+            accounts,
+        } => {
+            busy(&app, &file, Some("Adding the key…")).await;
+            let result = reg
+                .add_key(&file, wallet_secret, mnemonic, passphrase, name, accounts)
+                .await;
+            busy(&app, &file, None).await;
+            match result {
+                Ok(()) => done(&app, "Added the key").await,
+                Err(e) => fail(&app, "Couldn't add the key", e).await,
+            }
+        }
+        WalletCommand::CreateAccount {
+            file,
+            wallet_secret,
+            key_id,
+            passphrase,
+            name,
+            index,
+        } => match reg
+            .create_account(&file, wallet_secret, &key_id, passphrase, name, index)
+            .await
+        {
+            Ok(id) => {
+                let mut a = app.write().await;
+                a.wallets.selected_account.insert(file, id);
+                drop(a);
+                done(&app, "Created the account").await
+            }
+            Err(e) => fail(&app, "Couldn't create the account", e).await,
+        },
+        WalletCommand::ImportXpub {
+            file,
+            wallet_secret,
+            name,
+            xpub,
+        } => match reg.import_xpub(&file, wallet_secret, name, xpub).await {
+            Ok(()) => done(&app, "Added the watch-only account").await,
+            Err(e) => fail(&app, "Couldn't add the watch-only account", e).await,
+        },
+        WalletCommand::RenameAccount {
+            file,
+            account,
+            name,
+            secret,
+        } => match reg.rename_account(&file, &account, name, secret).await {
+            Ok(()) => done(&app, "Renamed the account").await,
+            Err(e) => fail(&app, "Couldn't rename the account", e).await,
+        },
+        WalletCommand::NewAddress {
+            file,
+            account,
+            chain,
+        } => match reg.new_address(&file, &account, chain).await {
+            Ok(_) => done(&app, format!("Derived a new {} address", chain.label())).await,
+            Err(e) => fail(&app, "Couldn't derive an address", e).await,
+        },
+        WalletCommand::Rescan {
+            file,
+            account,
+            window,
+            depth,
+        } => match reg.rescan(&file, &account, window, depth).await {
+            Ok(()) => done(&app, "Scan finished").await,
+            Err(e) => fail(&app, "The scan failed", e).await,
+        },
+        WalletCommand::Freeze {
+            file,
+            account,
+            outpoints,
+            frozen,
+        } => {
+            let n = outpoints.len();
+            match reg.set_frozen(&file, &account, outpoints, frozen).await {
+                Ok(()) => {
+                    let verb = if frozen { "Froze" } else { "Unfroze" };
+                    done(
+                        &app,
+                        format!("{verb} {n} UTXO{}", if n == 1 { "" } else { "s" }),
+                    )
+                    .await
+                }
+                Err(e) => fail(&app, "Couldn't save the freeze list", e).await,
+            }
+        }
+        WalletCommand::Estimate {
+            file,
+            draft,
+            generation,
+        } => {
+            estimates.set(&file, generation);
+            {
+                let mut a = app.write().await;
+                a.wallets.send.insert(file.clone(), SendStatus::Estimating);
+                a.mark_dirty();
+            }
+            let result = reg.estimate(&file, &draft).await;
+            if !estimates.is_current(&file, generation) {
+                return;
+            }
+            let mut a = app.write().await;
+            let status = match result {
+                Ok(p) => SendStatus::Estimated(p),
+                Err(e) => SendStatus::EstimateFailed(format!("{e:#}")),
+            };
+            if matches!(
+                a.wallets.send.get(&file),
+                Some(SendStatus::Estimating) | None
+            ) {
+                a.wallets.send.insert(file, status);
+            }
+            a.mark_dirty();
+        }
+        WalletCommand::Send {
+            file,
+            draft,
+            wallet_secret,
+            payment_secret,
+        } => {
+            // No estimate may land over the send's progress.
+            estimates.set(&file, u64::MAX);
+            {
+                let mut a = app.write().await;
+                a.wallets
+                    .send
+                    .insert(file.clone(), SendStatus::Sending { submitted: 0 });
+                a.mark_dirty();
+            }
+            let result = reg.send(&file, &draft, wallet_secret, payment_secret).await;
+            let mut a = app.write().await;
+            let status = match result {
+                Ok((txids, fees, amount)) => SendStatus::Sent {
+                    txids,
+                    fees,
+                    amount,
+                },
+                Err(e) => {
+                    tracing::warn!(file, "wallet send failed: {e:#}");
+                    SendStatus::Failed(format!("{e:#}"))
+                }
+            };
+            a.wallets.send.insert(file, status);
+            a.mark_dirty();
+        }
+        WalletCommand::History {
+            file,
+            account,
+            start,
+            count,
+        } => {
+            let key = (file.clone(), account.clone());
+            {
+                let mut a = app.write().await;
+                a.wallets.history.entry(key.clone()).or_default().loading = true;
+                a.mark_dirty();
+            }
+            let result = reg.history(&file, &account, start, count).await;
+            let mut a = app.write().await;
+            let page = a.wallets.history.entry(key).or_default();
+            page.loading = false;
+            match result {
+                Ok((rows, total)) => {
+                    if start == 0 {
+                        page.rows = rows;
+                    } else {
+                        page.rows.extend(rows);
+                    }
+                    page.total = total;
+                    page.error = None;
+                }
+                Err(e) => page.error = Some(format!("{e:#}")),
+            }
+            a.mark_dirty();
+        }
+        WalletCommand::FeeRates => {
+            if let Ok(rates) = reg.fee_rates().await {
+                let mut a = app.write().await;
+                a.wallets.fee_rates = Some(rates);
+                a.mark_dirty();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_hides_secrets() {
+        let cmd = WalletCommand::Open {
+            file: "w".into(),
+            secret: Secret::from("hunter2"),
+        };
+        assert_eq!(format!("{cmd:?}"), "WalletCommand::Open");
+        let cmd = WalletCommand::AddKey {
+            file: "w".into(),
+            wallet_secret: Secret::from("pw"),
+            mnemonic: Secret::from("abandon ability"),
+            passphrase: Some(Secret::from("pass")),
+            name: None,
+            accounts: 1,
+        };
+        let s = format!("{cmd:?}");
+        assert!(!s.contains("abandon") && !s.contains("pass"));
+    }
+}

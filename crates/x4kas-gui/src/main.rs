@@ -32,6 +32,10 @@ fn main() -> Result<()> {
     let args = Args::parse();
     // Kept to the end of `main`: dropping it flushes and stops the log file's writer.
     let _logs = init_logging();
+    // The wallet SDK keeps its folder in a global: set it before any thread starts.
+    if let Err(e) = x4kas_core::wallet::init_storage() {
+        tracing::error!("wallets unavailable: {e:#}");
+    }
 
     // Built manually (not #[tokio::main]) so the GUI can own the main thread, which
     // must stay outside the runtime context for `RwLock::blocking_*` to work.

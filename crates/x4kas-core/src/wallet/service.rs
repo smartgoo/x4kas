@@ -1,0 +1,2008 @@
+//! The open wallets and everything done with them. Each open wallet is an SDK [`Wallet`]
+//! with its own wRPC client to the node x4kas is connected to: the SDK's UTXO processor
+//! disconnects its client when a node check fails (no UTXO index, another network), which
+//! must never take down the app's own connection.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use futures::TryStreamExt;
+use kaspa_addresses::Address;
+use kaspa_bip32::{AddressType, Language, Mnemonic, WordCount};
+use kaspa_consensus_core::network::NetworkId;
+use kaspa_wallet_core::account::Account;
+use kaspa_wallet_core::account::descriptor::{AccountDescriptorProperty, AccountDescriptorValue};
+use kaspa_wallet_core::derivation::build_derivate_path;
+use kaspa_wallet_core::events::{Events, SyncState};
+use kaspa_wallet_core::prelude::{
+    AccountCreateArgs, AccountCreateArgsBip32, AccountCreateArgsBip32Watch, EncryptionKind, Fees,
+    PaymentDestination, PaymentOutput, PaymentOutputs, PrvKeyDataArgs, PrvKeyDataCreateArgs,
+    Secret, TransactionRecord, Wallet, WalletCreateArgs,
+};
+use kaspa_wallet_core::rpc::{DynRpcApi, Rpc};
+use kaspa_wallet_core::storage::keydata::PrvKeyDataVariantKind;
+use kaspa_wallet_core::storage::transaction::TransactionData;
+use kaspa_wallet_core::storage::{Binding, TransactionKind};
+use kaspa_wallet_core::tx::{Generator, GeneratorSettings, GeneratorSummary, Signer};
+use kaspa_wallet_core::utxo::{
+    Maturity, NetworkParams, UtxoEntryReference, UtxoEntryReferenceExtension,
+};
+use kaspa_wrpc_client::prelude::{
+    ConnectOptions, ConnectStrategy, KaspaRpcClient, Resolver, WrpcEncoding,
+};
+use tokio::sync::RwLock;
+use tokio::task::JoinHandle;
+use workflow_core::channel::MultiplexerChannel;
+
+use super::coins::CoinFile;
+use super::state::*;
+use crate::app::App;
+use crate::controller::RemoteTarget;
+
+/// How long a refresh waits for more events before rebuilding the views.
+const REFRESH_DEBOUNCE: Duration = Duration::from_millis(400);
+/// How a "Max" send backs off when its payment costs more than measured.
+const MAX_BACKOFF_SOMPI: u64 = 10_000;
+const MAX_BACKOFF_TRIES: usize = 5;
+/// How long a one-off connection (account discovery) may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The folder of the wallet files.
+pub fn storage_dir() -> PathBuf {
+    crate::config::data_dir().join(super::WALLETS_DIR)
+}
+
+/// Point the wallet SDK at [`storage_dir`]. Call once, first thing in `main`, before the
+/// runtime starts: the SDK keeps the folder in a global.
+pub fn init_storage() -> Result<()> {
+    let dir = storage_dir();
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let folder = dir.to_string_lossy().to_string();
+    // SAFETY: called once from `main` before any thread or wallet exists.
+    unsafe { kaspa_wallet_core::storage::local::set_default_storage_folder(folder) }
+        .map_err(|e| anyhow!("{e}"))?;
+    Ok(())
+}
+
+/// A file name for a new wallet from its title: lowercase letters, digits and dashes.
+pub fn file_name_for(title: &str) -> String {
+    let mut out = String::new();
+    for c in title.trim().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    let out = out.trim_end_matches('-').to_string();
+    if out.is_empty() { "wallet".into() } else { out }
+}
+
+/// A new random mnemonic.
+pub fn generate_mnemonic(words: u8) -> Result<String> {
+    let count = if words == 24 {
+        WordCount::Words24
+    } else {
+        WordCount::Words12
+    };
+    let m = Mnemonic::random(count, Language::English).map_err(|e| anyhow!("{e}"))?;
+    Ok(m.phrase().to_string())
+}
+
+/// Whether a phrase is a valid BIP39 mnemonic (words, checksum).
+pub fn validate_mnemonic(phrase: &str) -> Result<()> {
+    Mnemonic::new(normalize_phrase(phrase), Language::English)
+        .map(|_| ())
+        .map_err(|e| anyhow!("not a valid mnemonic: {e}"))
+}
+
+fn normalize_phrase(phrase: &str) -> String {
+    phrase
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// How the inputs of a send are picked.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CoinControl {
+    /// The SDK's selection over every mature UTXO not frozen.
+    #[default]
+    Auto,
+    /// Exactly these UTXOs (frozen or not): the send fails if they don't cover it.
+    Exactly(Vec<Outpoint>),
+    /// These first, then automatic selection over the rest.
+    Prefer(Vec<Outpoint>),
+}
+
+impl CoinControl {
+    pub fn selected(&self) -> &[Outpoint] {
+        match self {
+            CoinControl::Auto => &[],
+            CoinControl::Exactly(s) | CoinControl::Prefer(s) => s,
+        }
+    }
+}
+
+/// Where a send goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendTarget {
+    /// One or more outputs, amounts in sompi.
+    Outputs(Vec<(String, u64)>),
+    /// Everything the inputs hold, minus the fees, to one address.
+    Max(String),
+    /// Everything the inputs hold back to the account's own change address (compounding).
+    Consolidate,
+}
+
+/// A send as the user drafted it (no secrets).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SendDraft {
+    pub account: String,
+    pub target: SendTarget,
+    /// Sompi per gram of mass; `None` for the SDK's default (the minimum).
+    pub fee_rate: Option<f64>,
+    /// An extra fee on the final transaction, in sompi.
+    pub priority_fee: u64,
+    pub payload: Option<Vec<u8>>,
+    pub coins: CoinControl,
+}
+
+/// What [`WalletRegistry::create`] makes.
+pub struct CreateWallet {
+    pub title: String,
+    pub wallet_secret: Secret,
+    pub mnemonic: Secret,
+    /// The BIP39 passphrase, which the SDK calls the payment secret.
+    pub passphrase: Option<Secret>,
+    /// How many HD accounts to create (indices `0..accounts`, from a discovery).
+    pub accounts: u32,
+}
+
+impl std::fmt::Debug for CreateWallet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateWallet")
+            .field("title", &self.title)
+            .field("accounts", &self.accounts)
+            .finish_non_exhaustive()
+    }
+}
+
+struct Handle {
+    wallet: Arc<Wallet>,
+    client: StdMutex<Option<Arc<KaspaRpcClient>>>,
+    /// Held while the wallet is open, so no other x4kas process opens the file.
+    _lock: std::fs::File,
+    events: StdMutex<Option<JoinHandle<()>>>,
+    network: NetworkId,
+    /// Whether `Wallet::start` ran (its `stop` waits for a task that must be running).
+    started: std::sync::atomic::AtomicBool,
+}
+
+impl Handle {
+    async fn stop(&self) {
+        if self
+            .started
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+            && let Err(e) = self.wallet.stop().await
+        {
+            tracing::debug!("wallet stop: {e}");
+        }
+    }
+}
+
+/// The open wallets (owned by the controller, shared with its wallet tasks).
+pub struct WalletRegistry {
+    app: Arc<RwLock<App>>,
+    folder: PathBuf,
+    open: StdMutex<HashMap<String, Arc<Handle>>>,
+    /// The node the wallets talk to and its network.
+    target: StdMutex<Option<RemoteTarget>>,
+    /// The network a wallet opened offline uses (the last connection's).
+    default_network: StdMutex<String>,
+    request_seq: std::sync::atomic::AtomicU64,
+}
+
+fn err(e: impl std::fmt::Display) -> anyhow::Error {
+    anyhow!("{e}")
+}
+
+impl WalletRegistry {
+    pub fn new(app: Arc<RwLock<App>>, default_network: String) -> Arc<Self> {
+        Self::with_folder(app, default_network, storage_dir())
+    }
+
+    pub fn with_folder(
+        app: Arc<RwLock<App>>,
+        default_network: String,
+        folder: PathBuf,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            app,
+            folder,
+            open: Default::default(),
+            target: Default::default(),
+            default_network: StdMutex::new(default_network),
+            request_seq: Default::default(),
+        })
+    }
+
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    pub fn next_request(&self) -> u64 {
+        self.request_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
+    }
+
+    fn handle(&self, file: &str) -> Result<Arc<Handle>> {
+        self.open
+            .lock()
+            .unwrap()
+            .get(file)
+            .cloned()
+            .ok_or_else(|| anyhow!("the wallet `{file}` isn't open"))
+    }
+
+    pub fn is_open(&self, file: &str) -> bool {
+        self.open.lock().unwrap().contains_key(file)
+    }
+
+    pub fn open_files(&self) -> Vec<String> {
+        self.open.lock().unwrap().keys().cloned().collect()
+    }
+
+    fn network(&self) -> Result<NetworkId> {
+        let name = match &*self.target.lock().unwrap() {
+            Some(t) => t.network.clone(),
+            None => self.default_network.lock().unwrap().clone(),
+        };
+        NetworkId::from_str(&name).map_err(|e| anyhow!("network `{name}`: {e}"))
+    }
+
+    // ---- the wallet files ----
+
+    /// The wallet files in the folder (`*.wallet`), with their titles.
+    pub async fn list(&self) -> Result<Vec<WalletFile>> {
+        let wallet =
+            Wallet::try_with_rpc(None, Wallet::local_store().map_err(err)?, None).map_err(err)?;
+        let list = wallet.store().wallet_list().await.map_err(err)?;
+        let mut files: Vec<WalletFile> = list
+            .into_iter()
+            .map(|d| WalletFile {
+                file: d.filename.trim_end_matches(".wallet").to_string(),
+                title: d.title,
+            })
+            .collect();
+        files.sort_by(|a, b| {
+            a.display_name()
+                .to_lowercase()
+                .cmp(&b.display_name().to_lowercase())
+        });
+        Ok(files)
+    }
+
+    pub async fn refresh_files(&self) {
+        let result = self.list().await;
+        let mut app = self.app.write().await;
+        match result {
+            Ok(files) => {
+                app.wallets.files = files;
+                app.wallets.storage_error = None;
+            }
+            Err(e) => {
+                tracing::warn!("couldn't list the wallets: {e:#}");
+                app.wallets.storage_error = Some(format!("{e:#}"));
+            }
+        }
+        app.mark_dirty();
+    }
+
+    fn lock_file(&self, file: &str) -> Result<std::fs::File> {
+        std::fs::create_dir_all(&self.folder)?;
+        let path = self.folder.join(format!("{file}.wallet.lock"));
+        let lock = std::fs::File::create(&path)?;
+        match lock.try_lock() {
+            Ok(()) => Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                bail!("the wallet `{file}` is open in another x4kas process")
+            }
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    fn new_wallet(&self, network: NetworkId) -> Result<Arc<Wallet>> {
+        let store = Wallet::local_store().map_err(err)?;
+        Ok(Wallet::try_with_rpc(None, store, Some(network))
+            .map_err(err)?
+            .to_arc())
+    }
+
+    /// Create a wallet file with a key from `args.mnemonic` and its HD accounts, and leave
+    /// it open.
+    pub async fn create(self: &Arc<Self>, args: CreateWallet) -> Result<String> {
+        let network = self.network()?;
+        let base = file_name_for(&args.title);
+        let existing: HashSet<String> = self.list().await?.into_iter().map(|f| f.file).collect();
+        let mut file = base.clone();
+        let mut n = 2;
+        while existing.contains(&file) {
+            file = format!("{base}-{n}");
+            n += 1;
+        }
+        let lock = self.lock_file(&file)?;
+        let wallet = self.new_wallet(network)?;
+        let mnemonic = Secret::from(normalize_phrase(args.mnemonic.as_str().map_err(err)?));
+        Mnemonic::new(mnemonic.as_str().map_err(err)?, Language::English)
+            .map_err(|e| anyhow!("not a valid mnemonic: {e}"))?;
+        let create = WalletCreateArgs::new(
+            Some(args.title.clone()),
+            Some(file.clone()),
+            EncryptionKind::XChaCha20Poly1305,
+            None,
+            false,
+        );
+        wallet
+            .create_wallet(&args.wallet_secret, create)
+            .await
+            .map_err(err)?;
+        let key = PrvKeyDataCreateArgs::new(
+            Some("Key 1".into()),
+            args.passphrase.clone(),
+            mnemonic,
+            PrvKeyDataVariantKind::Mnemonic,
+        );
+        let key_id = wallet
+            .create_prv_key_data(&args.wallet_secret, key)
+            .await
+            .map_err(err)?;
+        {
+            let guard = wallet.guard();
+            let guard = guard.lock().await;
+            for index in 0..args.accounts.max(1) {
+                let account_args = AccountCreateArgs::Bip32 {
+                    prv_key_data_args: PrvKeyDataArgs::new(key_id, args.passphrase.clone()),
+                    account_args: AccountCreateArgsBip32::new(None, Some(index as u64)),
+                };
+                wallet
+                    .create_account(&args.wallet_secret, account_args, true, &guard)
+                    .await
+                    .map_err(err)?;
+            }
+        }
+        tracing::info!(file, accounts = args.accounts.max(1), "wallet created");
+        self.register(&file, wallet, lock, network).await?;
+        self.refresh_files().await;
+        Ok(file)
+    }
+
+    /// Copy a wallet file from elsewhere (kaspa-ng's or kaspa-cli's `~/.kaspa`) into the
+    /// wallets folder; it opens with its own password.
+    pub async fn import_file(&self, source: &Path) -> Result<String> {
+        let name = source
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| anyhow!("{} isn't a wallet file", source.display()))?;
+        if source.extension().and_then(|e| e.to_str()) != Some("wallet") {
+            bail!("{} isn't a .wallet file", source.display());
+        }
+        let mut file = file_name_for(name);
+        let mut n = 2;
+        while self.folder.join(format!("{file}.wallet")).exists() {
+            file = format!("{}-{n}", file_name_for(name));
+            n += 1;
+        }
+        std::fs::create_dir_all(&self.folder)?;
+        std::fs::copy(source, self.folder.join(format!("{file}.wallet")))
+            .with_context(|| format!("copy {}", source.display()))?;
+        tracing::info!(file, "wallet file imported");
+        self.refresh_files().await;
+        Ok(file)
+    }
+
+    /// Open a wallet file with its password and activate its accounts.
+    pub async fn open(self: &Arc<Self>, file: &str, secret: Secret) -> Result<()> {
+        if self.is_open(file) {
+            return Ok(());
+        }
+        let network = self.network()?;
+        let lock = self.lock_file(file)?;
+        let wallet = self.new_wallet(network)?;
+        {
+            let guard = wallet.guard();
+            let guard = guard.lock().await;
+            wallet
+                .open(&secret, Some(file.to_string()), Default::default(), &guard)
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+        }
+        tracing::info!(file, "wallet opened");
+        self.register(file, wallet, lock, network).await
+    }
+
+    /// Track an open wallet: start it, connect it and follow its events.
+    async fn register(
+        self: &Arc<Self>,
+        file: &str,
+        wallet: Arc<Wallet>,
+        lock: std::fs::File,
+        network: NetworkId,
+    ) -> Result<()> {
+        let handle = Arc::new(Handle {
+            wallet: wallet.clone(),
+            client: StdMutex::new(None),
+            _lock: lock,
+            events: StdMutex::new(None),
+            network,
+            started: Default::default(),
+        });
+        // Listen before anything starts, so no event is missed.
+        let events = wallet.multiplexer().channel();
+        self.open
+            .lock()
+            .unwrap()
+            .insert(file.to_string(), handle.clone());
+        let this = self.clone();
+        let name = file.to_string();
+        let task = tokio::spawn(async move {
+            this.follow_events(name, events).await;
+        });
+        *handle.events.lock().unwrap() = Some(task);
+        let target = self.target.lock().unwrap().clone();
+        self.bind(&handle, target.as_ref()).await;
+        {
+            let guard = wallet.guard();
+            let guard = guard.lock().await;
+            wallet.activate_accounts(None, &guard).await.map_err(err)?;
+        }
+        self.app.write().await.wallets.selected = Some(file.to_string());
+        self.refresh(file).await;
+        Ok(())
+    }
+
+    /// Point a wallet at the node (or at none) and start it.
+    async fn bind(&self, handle: &Handle, target: Option<&RemoteTarget>) {
+        let wallet = &handle.wallet;
+        handle.stop().await;
+        let old = handle.client.lock().unwrap().take();
+        if let Some(old) = old {
+            let _ = old.disconnect().await;
+        }
+        let rpc = match target {
+            Some(t) if NetworkId::from_str(&t.network).ok() == Some(handle.network) => {
+                match KaspaRpcClient::new_with_args(
+                    WrpcEncoding::Borsh,
+                    t.url.as_deref(),
+                    t.url.is_none().then(Resolver::default),
+                    Some(handle.network),
+                    None,
+                ) {
+                    Ok(client) => {
+                        let client = Arc::new(client);
+                        *handle.client.lock().unwrap() = Some(client.clone());
+                        let ctl = client.ctl().clone();
+                        let api: Arc<DynRpcApi> = client;
+                        Some(Rpc::new(api, ctl))
+                    }
+                    Err(e) => {
+                        tracing::warn!("wallet RPC client: {e}");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        let connect = rpc.is_some();
+        if let Err(e) = wallet.bind_rpc(rpc).await {
+            tracing::warn!("wallet bind: {e}");
+        }
+        // The SDK's UTXO processor can't start without a node.
+        if connect {
+            match wallet.start().await {
+                Ok(()) => handle
+                    .started
+                    .store(true, std::sync::atomic::Ordering::SeqCst),
+                Err(e) => tracing::warn!("wallet start: {e}"),
+            }
+        }
+        if connect {
+            let client = handle.client.lock().unwrap().clone();
+            if let Some(client) = client {
+                let options = ConnectOptions {
+                    block_async_connect: false,
+                    strategy: ConnectStrategy::Retry,
+                    ..Default::default()
+                };
+                if let Err(e) = client.connect(Some(options)).await {
+                    tracing::warn!("wallet connect: {e}");
+                }
+            }
+        }
+    }
+
+    /// The node changed (or went away). Wallets of another network are closed: their
+    /// accounts derive addresses for the network they were opened on.
+    pub async fn set_target(self: &Arc<Self>, target: Option<RemoteTarget>) {
+        if let Some(t) = &target {
+            *self.default_network.lock().unwrap() = t.network.clone();
+        }
+        *self.target.lock().unwrap() = target.clone();
+        let handles: Vec<(String, Arc<Handle>)> = self
+            .open
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (file, handle) in handles {
+            let other_network = target
+                .as_ref()
+                .is_some_and(|t| NetworkId::from_str(&t.network).ok() != Some(handle.network));
+            if other_network {
+                tracing::info!(file, "closing a wallet of another network");
+                let _ = self.close(&file).await;
+                let mut app = self.app.write().await;
+                app.wallets.notice = Some(format!(
+                    "Closed `{file}`: it was opened on {}; open it again on this network",
+                    handle.network
+                ));
+                continue;
+            }
+            self.bind(&handle, target.as_ref()).await;
+            self.set_sync(
+                &file,
+                if target.is_some() {
+                    SyncView::Connecting
+                } else {
+                    SyncView::Offline
+                },
+            )
+            .await;
+        }
+    }
+
+    pub async fn close(&self, file: &str) -> Result<()> {
+        let handle = self.open.lock().unwrap().remove(file);
+        let Some(handle) = handle else { return Ok(()) };
+        let result = handle.wallet.close().await.map_err(err);
+        handle.stop().await;
+        let client = handle.client.lock().unwrap().take();
+        if let Some(client) = client {
+            let _ = client.disconnect().await;
+        }
+        if let Some(task) = handle.events.lock().unwrap().take() {
+            task.abort();
+        }
+        tracing::info!(file, "wallet closed");
+        let mut app = self.app.write().await;
+        app.wallets.forget(file);
+        app.mark_dirty();
+        result
+    }
+
+    pub async fn close_all(&self) {
+        for file in self.open_files() {
+            if let Err(e) = self.close(&file).await {
+                tracing::warn!(file, "closing the wallet: {e:#}");
+            }
+        }
+    }
+
+    pub async fn rename_wallet(&self, file: &str, title: &str, secret: Secret) -> Result<()> {
+        let handle = self.handle(file)?;
+        handle
+            .wallet
+            .clone()
+            .as_api()
+            .wallet_rename(Some(title), None, secret)
+            .await
+            .map_err(err)?;
+        drop(handle);
+        self.refresh_files().await;
+        self.refresh(file).await;
+        Ok(())
+    }
+
+    pub async fn change_secret(&self, file: &str, old: Secret, new: Secret) -> Result<()> {
+        let handle = self.handle(file)?;
+        handle
+            .wallet
+            .clone()
+            .as_api()
+            .wallet_change_secret(old, new)
+            .await
+            .map_err(err)?;
+        tracing::info!(file, "wallet password changed");
+        Ok(())
+    }
+
+    /// Move a closed wallet's file (and its coin file) into `trash/` beside it.
+    pub async fn delete(&self, file: &str) -> Result<()> {
+        if self.is_open(file) {
+            bail!("close the wallet first");
+        }
+        let _lock = self.lock_file(file)?;
+        let trash = self.folder.join("trash");
+        std::fs::create_dir_all(&trash)?;
+        let stamp = crate::format::now_ms();
+        for name in [format!("{file}.wallet"), format!("{file}.coins.toml")] {
+            let from = self.folder.join(&name);
+            if from.exists() {
+                std::fs::rename(&from, trash.join(format!("{name}.{stamp}")))?;
+            }
+        }
+        let _ = std::fs::remove_file(self.folder.join(format!("{file}.wallet.lock")));
+        tracing::info!(file, "wallet moved to the trash");
+        self.refresh_files().await;
+        Ok(())
+    }
+
+    // ---- keys and accounts ----
+
+    /// Add a key (a mnemonic) to a wallet and create its first HD account.
+    pub async fn add_key(
+        &self,
+        file: &str,
+        wallet_secret: Secret,
+        mnemonic: Secret,
+        passphrase: Option<Secret>,
+        name: Option<String>,
+        accounts: u32,
+    ) -> Result<()> {
+        let handle = self.handle(file)?;
+        let wallet = &handle.wallet;
+        let phrase = Secret::from(normalize_phrase(mnemonic.as_str().map_err(err)?));
+        validate_mnemonic(phrase.as_str().map_err(err)?)?;
+        let keys = wallet
+            .clone()
+            .as_api()
+            .prv_key_data_enumerate()
+            .await
+            .map_err(err)?;
+        let name = name.unwrap_or_else(|| format!("Key {}", keys.len() + 1));
+        let args = PrvKeyDataCreateArgs::new(
+            Some(name),
+            passphrase.clone(),
+            phrase,
+            PrvKeyDataVariantKind::Mnemonic,
+        );
+        let key_id = wallet
+            .create_prv_key_data(&wallet_secret, args)
+            .await
+            .map_err(err)?;
+        let guard = wallet.guard();
+        let guard = guard.lock().await;
+        let mut ids = Vec::new();
+        for index in 0..accounts.max(1) {
+            let account_args = AccountCreateArgs::Bip32 {
+                prv_key_data_args: PrvKeyDataArgs::new(key_id, passphrase.clone()),
+                account_args: AccountCreateArgsBip32::new(None, Some(index as u64)),
+            };
+            let account = wallet
+                .create_account(&wallet_secret, account_args, true, &guard)
+                .await
+                .map_err(err)?;
+            ids.push(*account.id());
+        }
+        wallet
+            .activate_accounts(Some(&ids), &guard)
+            .await
+            .map_err(err)?;
+        drop(guard);
+        tracing::info!(file, "key added");
+        self.refresh(file).await;
+        Ok(())
+    }
+
+    /// Create an HD account on one of the wallet's keys, at `index` or the next free one.
+    pub async fn create_account(
+        &self,
+        file: &str,
+        wallet_secret: Secret,
+        key_id: &str,
+        passphrase: Option<Secret>,
+        name: Option<String>,
+        index: Option<u64>,
+    ) -> Result<String> {
+        let handle = self.handle(file)?;
+        let wallet = &handle.wallet;
+        let keys = wallet
+            .clone()
+            .as_api()
+            .prv_key_data_enumerate()
+            .await
+            .map_err(err)?;
+        let key = keys
+            .iter()
+            .find(|k| k.id.to_string() == key_id)
+            .ok_or_else(|| anyhow!("no such key in this wallet"))?;
+        let index = match index {
+            Some(i) => Some(i),
+            None => {
+                // The next index past the key's highest, not its account count.
+                let used: Vec<u64> = wallet
+                    .active_accounts()
+                    .collect()
+                    .into_iter()
+                    .filter(|a| a.prv_key_data_id().ok() == Some(&key.id))
+                    .filter_map(|a| a.as_derivation_capable().ok().map(|d| d.account_index()))
+                    .collect();
+                Some(used.iter().max().map(|m| m + 1).unwrap_or(0))
+            }
+        };
+        let guard = wallet.guard();
+        let guard = guard.lock().await;
+        let account_args = AccountCreateArgs::Bip32 {
+            prv_key_data_args: PrvKeyDataArgs::new(key.id, passphrase),
+            account_args: AccountCreateArgsBip32::new(name.filter(|n| !n.trim().is_empty()), index),
+        };
+        let account = wallet
+            .create_account(&wallet_secret, account_args, true, &guard)
+            .await
+            .map_err(err)?;
+        let id = *account.id();
+        wallet
+            .activate_accounts(Some(&[id]), &guard)
+            .await
+            .map_err(err)?;
+        drop(guard);
+        tracing::info!(file, index, "account created");
+        self.refresh(file).await;
+        Ok(id.to_string())
+    }
+
+    /// Add a watch-only HD account from an extended public key (kpub/xpub).
+    pub async fn import_xpub(
+        &self,
+        file: &str,
+        wallet_secret: Secret,
+        name: Option<String>,
+        xpub: String,
+    ) -> Result<()> {
+        let handle = self.handle(file)?;
+        let wallet = &handle.wallet;
+        let guard = wallet.guard();
+        let guard = guard.lock().await;
+        let args = AccountCreateArgs::Bip32Watch {
+            account_args: AccountCreateArgsBip32Watch::new(
+                name.filter(|n| !n.trim().is_empty()),
+                vec![xpub.trim().to_string()],
+            ),
+        };
+        let account = wallet
+            .create_account(&wallet_secret, args, true, &guard)
+            .await
+            .map_err(err)?;
+        let id = *account.id();
+        wallet
+            .activate_accounts(Some(&[id]), &guard)
+            .await
+            .map_err(err)?;
+        drop(guard);
+        tracing::info!(file, "watch-only account imported");
+        self.refresh(file).await;
+        Ok(())
+    }
+
+    pub async fn rename_account(
+        &self,
+        file: &str,
+        account: &str,
+        name: Option<String>,
+        secret: Secret,
+    ) -> Result<()> {
+        let (_, acc) = self.account(file, account)?;
+        acc.rename(&secret, name.as_deref().filter(|n| !n.trim().is_empty()))
+            .await
+            .map_err(err)?;
+        self.refresh(file).await;
+        Ok(())
+    }
+
+    fn account(&self, file: &str, account: &str) -> Result<(Arc<Handle>, Arc<dyn Account>)> {
+        let handle = self.handle(file)?;
+        let acc = handle
+            .wallet
+            .active_accounts()
+            .collect()
+            .into_iter()
+            .find(|a| a.id().to_string() == account)
+            .ok_or_else(|| anyhow!("no such account in this wallet"))?;
+        Ok((handle, acc))
+    }
+
+    /// Derive the next receive or change address.
+    pub async fn new_address(&self, file: &str, account: &str, chain: Chain) -> Result<String> {
+        let (_, acc) = self.account(file, account)?;
+        let d = acc
+            .as_derivation_capable()
+            .map_err(|_| anyhow!("this account has a single address"))?;
+        let address = match chain {
+            Chain::Receive => d.new_receive_address().await,
+            Chain::Change => d.new_change_address().await,
+        }
+        .map_err(err)?;
+        self.refresh(file).await;
+        Ok(address.to_string())
+    }
+
+    /// Scan the account's addresses for funds: past its last used address by the gap
+    /// window, or (`depth`) up to a derivation index on both chains.
+    pub async fn rescan(
+        &self,
+        file: &str,
+        account: &str,
+        window: Option<usize>,
+        depth: Option<u32>,
+    ) -> Result<()> {
+        let (_, acc) = self.account(file, account)?;
+        self.set_busy(file, Some("Scanning addresses…")).await;
+        let result = acc.clone().scan(window, depth).await.map_err(err);
+        self.set_busy(file, None).await;
+        result?;
+        tracing::info!(file, depth, "account rescanned");
+        self.refresh(file).await;
+        Ok(())
+    }
+
+    /// Find the BIP44 accounts of a mnemonic that hold funds, on a connection of its own.
+    /// Returns the last account index with funds (0 when none has).
+    pub async fn discover(
+        &self,
+        mnemonic: Secret,
+        passphrase: Option<Secret>,
+        address_extent: u32,
+        account_extent: u32,
+    ) -> Result<u32> {
+        let target = self
+            .target
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow!("connect to a node to look for accounts"))?;
+        let network = NetworkId::from_str(&target.network).map_err(err)?;
+        let client = Arc::new(
+            KaspaRpcClient::new_with_args(
+                WrpcEncoding::Borsh,
+                target.url.as_deref(),
+                target.url.is_none().then(Resolver::default),
+                Some(network),
+                None,
+            )
+            .map_err(err)?,
+        );
+        client
+            .connect(Some(ConnectOptions {
+                block_async_connect: true,
+                strategy: ConnectStrategy::Fallback,
+                connect_timeout: Some(CONNECT_TIMEOUT),
+                ..Default::default()
+            }))
+            .await
+            .map_err(err)?;
+        let ctl = client.ctl().clone();
+        let api: Arc<DynRpcApi> = client.clone();
+        let wallet = Wallet::try_with_rpc(
+            Some(Rpc::new(api, ctl)),
+            Wallet::resident_store().map_err(err)?,
+            Some(network),
+        )
+        .map_err(err)?
+        .to_arc();
+        let phrase = Secret::from(normalize_phrase(mnemonic.as_str().map_err(err)?));
+        let result = wallet
+            .scan_bip44_accounts(phrase, passphrase, address_extent, account_extent)
+            .await;
+        let _ = client.disconnect().await;
+        result.map_err(err)
+    }
+
+    // ---- coin control ----
+
+    pub async fn set_frozen(
+        &self,
+        file: &str,
+        account: &str,
+        outpoints: Vec<Outpoint>,
+        frozen: bool,
+    ) -> Result<()> {
+        let path = CoinFile::path(&self.folder, file);
+        let account = account.to_string();
+        tokio::task::spawn_blocking(move || {
+            CoinFile::update_file(&path, |f| f.set_frozen(&account, &outpoints, frozen))
+        })
+        .await??;
+        self.refresh(file).await;
+        Ok(())
+    }
+
+    fn frozen(&self, file: &str, account: &str) -> BTreeSet<Outpoint> {
+        CoinFile::load(&CoinFile::path(&self.folder, file))
+            .map(|f| f.frozen(account))
+            .unwrap_or_else(|e| {
+                tracing::warn!(file, "coin file: {e:#}");
+                BTreeSet::new()
+            })
+    }
+
+    // ---- sending ----
+
+    /// The node's fee rate estimate (sompi per gram), low / normal / priority.
+    pub async fn fee_rates(&self) -> Result<FeeRates> {
+        let handle = self
+            .open
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .cloned()
+            .ok_or_else(|| anyhow!("no open wallet"))?;
+        let api = handle
+            .wallet
+            .try_rpc_api()
+            .ok_or_else(|| anyhow!("not connected"))?;
+        let estimate = api.get_fee_estimate().await.map_err(err)?;
+        let low = estimate
+            .low_buckets
+            .first()
+            .map(|b| b.feerate)
+            .unwrap_or(1.0);
+        let normal = estimate
+            .normal_buckets
+            .first()
+            .map(|b| b.feerate)
+            .unwrap_or(low);
+        Ok(FeeRates {
+            low,
+            normal,
+            priority: estimate.priority_bucket.feerate,
+        })
+    }
+
+    /// The inputs a draft may use, mature only: (the iterator's entries, the priority ones).
+    fn inputs(
+        &self,
+        file: &str,
+        acc: &Arc<dyn Account>,
+        coins: &CoinControl,
+    ) -> Result<(
+        Vec<UtxoEntryReference>,
+        Option<Vec<UtxoEntryReference>>,
+        u64,
+    )> {
+        let mature = mature_entries(acc);
+        let frozen = self.frozen(file, &acc.id().to_string());
+        let key = |u: &UtxoEntryReference| outpoint_of(u);
+        let selected: BTreeSet<Outpoint> = coins.selected().iter().cloned().collect();
+        match coins {
+            CoinControl::Auto => {
+                let free: Vec<_> = mature
+                    .into_iter()
+                    .filter(|u| !frozen.contains(&key(u)))
+                    .collect();
+                let total = free.iter().map(|u| u.amount()).sum();
+                Ok((free, None, total))
+            }
+            CoinControl::Exactly(_) => {
+                let chosen: Vec<_> = mature
+                    .into_iter()
+                    .filter(|u| selected.contains(&key(u)))
+                    .collect();
+                if chosen.len() != selected.len() {
+                    bail!(
+                        "{} of the selected UTXOs aren't spendable now (pending, already spent or unknown)",
+                        selected.len() - chosen.len()
+                    );
+                }
+                let total = chosen.iter().map(|u| u.amount()).sum();
+                Ok((chosen, None, total))
+            }
+            CoinControl::Prefer(_) => {
+                let (chosen, rest): (Vec<_>, Vec<_>) =
+                    mature.into_iter().partition(|u| selected.contains(&key(u)));
+                let rest: Vec<_> = rest
+                    .into_iter()
+                    .filter(|u| !frozen.contains(&key(u)))
+                    .collect();
+                let total = chosen.iter().chain(rest.iter()).map(|u| u.amount()).sum();
+                Ok((rest, Some(chosen), total))
+            }
+        }
+    }
+
+    fn generator(
+        &self,
+        handle: &Handle,
+        file: &str,
+        acc: &Arc<dyn Account>,
+        draft: &SendDraft,
+        destination: PaymentDestination,
+        signer: Option<Arc<Signer>>,
+    ) -> Result<(Generator, u64)> {
+        let (iter, priority, total) = self.inputs(file, acc, &draft.coins)?;
+        let mut settings = GeneratorSettings::try_new_with_iterator(
+            handle.network,
+            Box::new(iter.into_iter()),
+            priority,
+            acc.change_address().map_err(err)?,
+            acc.sig_op_count(),
+            acc.minimum_signatures(),
+            destination,
+            draft.fee_rate,
+            Fees::SenderPays(draft.priority_fee),
+            draft.payload.clone(),
+            Some(handle.wallet.multiplexer().clone()),
+        )
+        .map_err(err)?;
+        settings.source_utxo_context = Some(acc.utxo_context().clone());
+        let signer = signer.map(|s| s as Arc<dyn kaspa_wallet_core::tx::SignerT>);
+        Ok((
+            Generator::try_new(settings, signer, None).map_err(err)?,
+            total,
+        ))
+    }
+
+    /// Run a generator without signing to the end: its summary.
+    async fn dry_run(generator: &Generator) -> Result<GeneratorSummary> {
+        let mut stream = generator.stream();
+        while let Some(tx) = stream.try_next().await.map_err(err)? {
+            drop(tx);
+        }
+        Ok(generator.summary())
+    }
+
+    /// For a "Max" send: what the inputs hold minus the fees of sending it all.
+    async fn max_amount(
+        &self,
+        handle: &Handle,
+        file: &str,
+        acc: &Arc<dyn Account>,
+        draft: &SendDraft,
+    ) -> Result<u64> {
+        let (generator, total) =
+            self.generator(handle, file, acc, draft, PaymentDestination::Change, None)?;
+        let summary = Self::dry_run(&generator).await?;
+        total
+            .checked_sub(summary.aggregate_fees)
+            .filter(|a| *a > 0)
+            .ok_or_else(|| anyhow!("the inputs don't cover the fees"))
+    }
+
+    fn destination(target: &SendTarget, max: Option<u64>) -> Result<PaymentDestination> {
+        Ok(match target {
+            SendTarget::Consolidate => PaymentDestination::Change,
+            SendTarget::Max(address) => {
+                let address =
+                    Address::try_from(address.as_str()).map_err(|e| anyhow!("{address}: {e}"))?;
+                PaymentOutputs::from((address, max.unwrap_or(0))).into()
+            }
+            SendTarget::Outputs(outputs) => {
+                if outputs.is_empty() {
+                    bail!("no destination");
+                }
+                let outputs = outputs
+                    .iter()
+                    .map(|(a, amount)| {
+                        if *amount == 0 {
+                            bail!("an output has no amount");
+                        }
+                        let address =
+                            Address::try_from(a.as_str()).map_err(|e| anyhow!("{a}: {e}"))?;
+                        Ok(PaymentOutput::new(address, *amount))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                PaymentOutputs { outputs }.into()
+            }
+        })
+    }
+
+    /// For a "Max" send: the largest amount whose payment the inputs cover. It starts
+    /// from a consolidation's fees and backs off when the payment's output costs more
+    /// mass (another script type).
+    async fn fit_max(
+        &self,
+        handle: &Handle,
+        file: &str,
+        acc: &Arc<dyn Account>,
+        draft: &SendDraft,
+    ) -> Result<u64> {
+        let mut amount = self.max_amount(handle, file, acc, draft).await?;
+        for _ in 0..MAX_BACKOFF_TRIES {
+            let destination = Self::destination(&draft.target, Some(amount))?;
+            let (generator, _) = self.generator(handle, file, acc, draft, destination, None)?;
+            match Self::dry_run(&generator).await {
+                Ok(_) => return Ok(amount),
+                Err(e) => {
+                    tracing::debug!("max send of {amount} doesn't fit: {e:#}");
+                    amount = amount
+                        .checked_sub(MAX_BACKOFF_SOMPI)
+                        .filter(|a| *a > 0)
+                        .ok_or_else(|| anyhow!("the inputs don't cover the fees"))?;
+                }
+            }
+        }
+        bail!("couldn't fit a max send to the inputs")
+    }
+
+    /// What a draft would do, without signing.
+    pub async fn estimate(&self, file: &str, draft: &SendDraft) -> Result<SendPreview> {
+        let (handle, acc) = self.account(file, &draft.account)?;
+        let max = match &draft.target {
+            SendTarget::Max(_) => Some(self.fit_max(&handle, file, &acc, draft).await?),
+            _ => None,
+        };
+        let destination = Self::destination(&draft.target, max)?;
+        let (generator, total) = self.generator(&handle, file, &acc, draft, destination, None)?;
+        let summary = Self::dry_run(&generator).await?;
+        let amount = match &draft.target {
+            SendTarget::Outputs(o) => o.iter().map(|(_, a)| a).sum(),
+            SendTarget::Max(_) => max.unwrap_or(0),
+            SendTarget::Consolidate => summary.final_transaction_amount.unwrap_or(0),
+        };
+        Ok(SendPreview {
+            amount,
+            fees: summary.aggregate_fees,
+            mass: summary.aggregate_mass,
+            transactions: summary.number_of_generated_transactions,
+            utxos: summary.aggregated_utxos,
+            selected_total: (!matches!(draft.coins, CoinControl::Auto)).then_some(total),
+        })
+    }
+
+    /// Sign and submit a draft. Progress goes to `app.wallets.send`.
+    pub async fn send(
+        &self,
+        file: &str,
+        draft: &SendDraft,
+        wallet_secret: Secret,
+        payment_secret: Option<Secret>,
+    ) -> Result<(Vec<String>, u64, u64)> {
+        let (handle, acc) = self.account(file, &draft.account)?;
+        if handle.wallet.try_rpc_api().is_none() || !handle.wallet.is_connected() {
+            bail!("the wallet isn't connected to a node");
+        }
+        let keydata = acc
+            .prv_key_data(wallet_secret)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        let signer = Arc::new(Signer::new(acc.clone(), keydata, payment_secret));
+        let max = match &draft.target {
+            SendTarget::Max(_) => Some(self.fit_max(&handle, file, &acc, draft).await?),
+            _ => None,
+        };
+        let destination = Self::destination(&draft.target, max)?;
+        let (generator, _) =
+            self.generator(&handle, file, &acc, draft, destination, Some(signer))?;
+        let api = handle.wallet.rpc_api();
+        let mut stream = generator.stream();
+        let mut txids = Vec::new();
+        while let Some(tx) = stream.try_next().await.map_err(err)? {
+            tx.try_sign().map_err(err)?;
+            let id = tx.try_submit(&api).await.map_err(err)?;
+            tracing::debug!(txid = %id, "wallet transaction submitted");
+            txids.push(id.to_string());
+            let mut app = self.app.write().await;
+            app.wallets.send.insert(
+                file.to_string(),
+                SendStatus::Sending {
+                    submitted: txids.len(),
+                },
+            );
+            app.mark_dirty();
+        }
+        let summary = generator.summary();
+        tracing::info!(file, transactions = txids.len(), "wallet send submitted");
+        let amount = summary.final_transaction_amount.unwrap_or(0);
+        Ok((txids, summary.aggregate_fees, amount))
+    }
+
+    /// Wait until an open wallet is synced with its node and every account scanned (for
+    /// the CLI, which reads balances and UTXOs once).
+    pub async fn wait_ready(&self, file: &str, timeout: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            {
+                let app = self.app.read().await;
+                let wallet = app
+                    .wallets
+                    .open
+                    .get(file)
+                    .ok_or_else(|| anyhow!("the wallet `{file}` isn't open"))?;
+                match &wallet.sync {
+                    SyncView::NoUtxoIndex => {
+                        bail!("the node has no UTXO index (start it with --utxoindex)")
+                    }
+                    SyncView::Error(e) => bail!("{e}"),
+                    SyncView::Synced if wallet.accounts.iter().all(|a| a.balance.is_some()) => {
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                bail!(
+                    "the wallet didn't sync with the node within {}s",
+                    timeout.as_secs()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            self.refresh(file).await;
+        }
+    }
+
+    // ---- history ----
+
+    pub async fn history(
+        &self,
+        file: &str,
+        account: &str,
+        start: u64,
+        count: u64,
+    ) -> Result<(Vec<HistoryRow>, u64)> {
+        let (handle, acc) = self.account(file, account)?;
+        let store = handle
+            .wallet
+            .store()
+            .as_transaction_record_store()
+            .map_err(err)?;
+        let binding = Binding::Account(*acc.id());
+        let range = store
+            .load_range(
+                &binding,
+                &handle.network,
+                None,
+                start as usize..(start + count) as usize,
+            )
+            .await
+            .map_err(err)?;
+        let rows = range.transactions.iter().map(|r| history_row(r)).collect();
+        Ok((rows, range.total))
+    }
+
+    // ---- the views ----
+
+    async fn set_busy(&self, file: &str, what: Option<&str>) {
+        let mut app = self.app.write().await;
+        match what {
+            Some(w) => app.wallets.busy.insert(file.to_string(), w.to_string()),
+            None => app.wallets.busy.remove(file),
+        };
+        app.mark_dirty();
+    }
+
+    async fn set_sync(&self, file: &str, sync: SyncView) {
+        let mut app = self.app.write().await;
+        if let Some(w) = app.wallets.open.get_mut(file) {
+            w.sync = sync;
+            app.mark_dirty();
+        }
+    }
+
+    /// Rebuild an open wallet's view from the SDK (and the node's UTXOs for its
+    /// addresses, when connected).
+    pub async fn refresh(&self, file: &str) {
+        let Ok(handle) = self.handle(file) else {
+            return;
+        };
+        match self.snapshot(file, &handle).await {
+            Ok(mut view) => {
+                let mut app = self.app.write().await;
+                if let Some(old) = app.wallets.open.get(file) {
+                    view.sync = old.sync.clone();
+                    if view.daa_score.is_none() {
+                        view.daa_score = old.daa_score;
+                    }
+                }
+                // The SDK announces a sync change, not the state it finds on connecting.
+                if handle.wallet.is_connected()
+                    && !matches!(view.sync, SyncView::NoUtxoIndex | SyncView::Error(_))
+                {
+                    view.sync = if handle.wallet.is_synced() {
+                        SyncView::Synced
+                    } else {
+                        SyncView::NodeSyncing
+                    };
+                }
+                app.wallets.open.insert(file.to_string(), view);
+                app.mark_dirty();
+            }
+            Err(e) => tracing::warn!(file, "wallet view: {e:#}"),
+        }
+    }
+
+    async fn snapshot(&self, file: &str, handle: &Handle) -> Result<OpenWalletView> {
+        let wallet = &handle.wallet;
+        let title = wallet.descriptor().and_then(|d| d.title);
+        let keys = match wallet.clone().as_api().prv_key_data_enumerate().await {
+            Ok(keys) => keys
+                .iter()
+                .map(|k| KeyView {
+                    id: k.id.to_string(),
+                    name: k.name.clone(),
+                    has_passphrase: k.is_encrypted,
+                })
+                .collect(),
+            Err(e) => {
+                tracing::debug!("keys: {e}");
+                Vec::new()
+            }
+        };
+        let params = NetworkParams::from(handle.network);
+        let daa = wallet.current_daa_score();
+        let api = wallet.try_rpc_api().filter(|_| wallet.is_connected());
+        let mut accounts = Vec::new();
+        let mut coin_file = CoinFile::load(&CoinFile::path(&self.folder, file)).unwrap_or_default();
+        let mut coins_changed = false;
+        for acc in wallet.active_accounts().collect() {
+            let id = acc.id().to_string();
+            let frozen = coin_file.frozen(&id);
+            let mut view = account_view(&acc);
+            let mut positions: HashMap<String, (Chain, u32)> = HashMap::new();
+            for row in &view.addresses {
+                positions.insert(row.address.clone(), (row.chain, row.index));
+            }
+            if positions.is_empty() {
+                for a in acc.account_addresses().unwrap_or_default() {
+                    positions.insert(a.to_string(), (Chain::Receive, 0));
+                }
+            }
+            let mature: HashSet<Outpoint> = mature_entries(&acc).iter().map(outpoint_of).collect();
+            // Whether the list is the node's whole answer (not the mature ones alone).
+            let mut complete = false;
+            let entries: Vec<UtxoEntryReference> = match &api {
+                Some(api) => {
+                    let addresses: Vec<Address> = positions
+                        .keys()
+                        .filter_map(|a| Address::try_from(a.as_str()).ok())
+                        .collect();
+                    match api.get_utxos_by_addresses(addresses).await {
+                        Ok(list) => {
+                            complete = true;
+                            list.into_iter().map(UtxoEntryReference::from).collect()
+                        }
+                        Err(e) => {
+                            tracing::debug!("wallet utxos: {e}");
+                            mature_entries(&acc)
+                        }
+                    }
+                }
+                None => mature_entries(&acc),
+            };
+            let scanned = acc.balance().is_some();
+            let mut rows: Vec<UtxoRow> = entries
+                .iter()
+                .map(|u| {
+                    let outpoint = outpoint_of(u);
+                    let state = if mature.contains(&outpoint) {
+                        UtxoState::Mature
+                    } else {
+                        match daa.map(|d| u.maturity(params, d)) {
+                            Some(Maturity::Stasis) => UtxoState::Stasis,
+                            Some(Maturity::Pending) => UtxoState::Pending,
+                            // Claimed by an outgoing transaction, unless the account
+                            // hasn't scanned yet (its context is still empty).
+                            Some(Maturity::Confirmed) if scanned => UtxoState::Spending,
+                            Some(Maturity::Confirmed) => UtxoState::Mature,
+                            None => UtxoState::Pending,
+                        }
+                    };
+                    let address = u
+                        .utxo
+                        .address
+                        .as_ref()
+                        .map(|a| a.to_string())
+                        .unwrap_or_default();
+                    UtxoRow {
+                        frozen: frozen.contains(&outpoint),
+                        chain: positions.get(&address).copied(),
+                        address,
+                        outpoint,
+                        amount: u.amount(),
+                        block_daa_score: u.utxo.block_daa_score,
+                        is_coinbase: u.utxo.is_coinbase,
+                        state,
+                    }
+                })
+                .collect();
+            rows.sort_by(|a, b| {
+                b.block_daa_score
+                    .cmp(&a.block_daa_score)
+                    .then(a.outpoint.cmp(&b.outpoint))
+            });
+            let mut per_address: BTreeMap<&str, (u64, usize)> = BTreeMap::new();
+            for r in &rows {
+                let e = per_address.entry(r.address.as_str()).or_default();
+                e.0 += r.amount;
+                e.1 += 1;
+            }
+            for a in &mut view.addresses {
+                if let Some((b, n)) = per_address.get(a.address.as_str()) {
+                    a.balance = *b;
+                    a.utxos = *n;
+                }
+            }
+            if complete && !frozen.is_empty() {
+                let unspent: BTreeSet<Outpoint> = rows.iter().map(|r| r.outpoint.clone()).collect();
+                coins_changed |= coin_file.retain_unspent(&id, &unspent);
+            }
+            view.utxos_truncated = rows.len() > MAX_UTXO_ROWS;
+            rows.truncate(MAX_UTXO_ROWS);
+            view.utxos = rows;
+            accounts.push(view);
+        }
+        if coins_changed {
+            let path = CoinFile::path(&self.folder, file);
+            let accounts: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
+            let keep = coin_file.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                CoinFile::update_file(&path, |f| {
+                    for a in &accounts {
+                        let frozen: Vec<Outpoint> = keep.frozen(a).into_iter().collect();
+                        let current: Vec<Outpoint> = f
+                            .frozen(a)
+                            .into_iter()
+                            .filter(|o| !frozen.contains(o))
+                            .collect();
+                        f.set_frozen(a, &current, false);
+                    }
+                })
+            })
+            .await;
+        }
+        accounts.sort_by(|a, b| {
+            a.key_id
+                .cmp(&b.key_id)
+                .then(a.account_index.cmp(&b.account_index))
+                .then(a.id.cmp(&b.id))
+        });
+        Ok(OpenWalletView {
+            file: WalletFile {
+                file: file.to_string(),
+                title,
+            },
+            network: handle.network.to_string(),
+            keys,
+            accounts,
+            sync: SyncView::Offline,
+            daa_score: daa,
+        })
+    }
+
+    /// Follow a wallet's events: sync state into its view, balance changes into a
+    /// refresh, received and confirmed transactions into notices.
+    async fn follow_events(
+        self: Arc<Self>,
+        file: String,
+        channel: MultiplexerChannel<Box<Events>>,
+    ) {
+        let events = channel.receiver.clone();
+        let mut dirty = false;
+        loop {
+            let event = if dirty {
+                match tokio::time::timeout(REFRESH_DEBOUNCE, events.recv()).await {
+                    Ok(e) => e,
+                    Err(_) => {
+                        dirty = false;
+                        self.refresh(&file).await;
+                        continue;
+                    }
+                }
+            } else {
+                events.recv().await
+            };
+            let Ok(event) = event else { break };
+            if !matches!(
+                *event,
+                Events::DaaScoreChange { .. } | Events::Metrics { .. }
+            ) {
+                tracing::debug!(file, event = ?event.kind(), "wallet event");
+            }
+            match *event {
+                Events::UtxoProcStart => {
+                    self.set_sync(&file, SyncView::NodeSyncing).await;
+                    // A (re)connect: restart the accounts so they scan on this node.
+                    if let Ok(handle) = self.handle(&file) {
+                        let wallet = handle.wallet.clone();
+                        let guard = wallet.guard();
+                        let guard = guard.lock().await;
+                        if let Err(e) = wallet.reload(true, &guard).await {
+                            tracing::warn!(file, "wallet reload: {e}");
+                        }
+                    }
+                    dirty = true;
+                }
+                Events::SyncState { sync_state } => {
+                    let sync = if matches!(sync_state, SyncState::Synced) {
+                        SyncView::Synced
+                    } else {
+                        SyncView::NodeSyncing
+                    };
+                    self.set_sync(&file, sync).await;
+                    dirty = true;
+                }
+                Events::UtxoIndexNotEnabled { .. } => {
+                    self.set_sync(&file, SyncView::NoUtxoIndex).await
+                }
+                Events::UtxoProcError { message } => {
+                    tracing::warn!(file, "wallet: {message}");
+                    self.set_sync(&file, SyncView::Error(message)).await;
+                }
+                Events::Disconnect { .. } => self.set_sync(&file, SyncView::Connecting).await,
+                Events::DaaScoreChange { current_daa_score } => {
+                    let mut app = self.app.write().await;
+                    if let Some(w) = app.wallets.open.get_mut(&file) {
+                        w.daa_score = Some(current_daa_score);
+                    }
+                }
+                Events::Pending { record }
+                | Events::Maturity { record }
+                | Events::Reorg { record } => {
+                    if !record.is_change() {
+                        self.notice(&file, &record).await;
+                    }
+                    dirty = true;
+                }
+                Events::Balance { .. }
+                | Events::Discovery { .. }
+                | Events::AccountCreate { .. }
+                | Events::AccountUpdate { .. }
+                | Events::AccountActivation { .. }
+                | Events::Stasis { .. } => dirty = true,
+                _ => {}
+            }
+        }
+    }
+
+    async fn notice(&self, file: &str, record: &TransactionRecord) {
+        let row = history_row(record);
+        let amount = crate::format::format_sompi_exact(row.value as i64);
+        let pending = !matches!(record.maturity(u64::MAX), Maturity::Confirmed)
+            || matches!(
+                record.transaction_data(),
+                TransactionData::Outgoing { .. } | TransactionData::Batch { .. }
+            ) && record.unixtime_msec().is_none();
+        let text = match row.kind {
+            k if k.is_incoming() => format!("Received {amount} KAS"),
+            HistoryKind::Outgoing | HistoryKind::TransferOut => format!("Sent {amount} KAS"),
+            HistoryKind::Reorg => format!("Reorg: {amount} KAS returned"),
+            _ => return,
+        };
+        let _ = pending;
+        let account = match &record.binding() {
+            Binding::Account(id) => Some(id.to_string()),
+            _ => None,
+        };
+        let mut app = self.app.write().await;
+        let account_name = account.as_ref().and_then(|id| {
+            app.wallets
+                .open
+                .get(file)
+                .and_then(|w| w.account(id))
+                .map(|a| a.display_name())
+        });
+        let wallet_name = app
+            .wallets
+            .open
+            .get(file)
+            .map(|w| w.file.display_name().to_string())
+            .unwrap_or_else(|| file.to_string());
+        let text = match account_name {
+            Some(a) => format!("{wallet_name} / {a}: {text}"),
+            None => format!("{wallet_name}: {text}"),
+        };
+        tracing::info!(file, "wallet: {}", row.kind.label());
+        app.wallets.push_notice(WalletNotice {
+            seq: 0,
+            wallet: file.to_string(),
+            account,
+            text,
+            txid: Some(row.txid),
+        });
+        app.mark_dirty();
+    }
+}
+
+fn mature_entries(acc: &Arc<dyn Account>) -> Vec<UtxoEntryReference> {
+    kaspa_wallet_core::utxo::UtxoIterator::new(acc.utxo_context()).collect()
+}
+
+fn outpoint_of(u: &UtxoEntryReference) -> Outpoint {
+    Outpoint {
+        txid: u.utxo.outpoint.transaction_id().to_string(),
+        index: u.utxo.outpoint.index(),
+    }
+}
+
+/// An account's view without its UTXOs (filled by the snapshot).
+fn account_view(acc: &Arc<dyn Account>) -> AccountView {
+    let kind = acc.account_kind().to_string();
+    let derivation = acc.clone().as_derivation_capable().ok();
+    let account_index = derivation.as_ref().map(|d| d.account_index());
+    let mut addresses = Vec::new();
+    if let Some(d) = &derivation {
+        let manager = d.derivation();
+        for (chain, m, ty) in [
+            (
+                Chain::Receive,
+                manager.receive_address_manager(),
+                AddressType::Receive,
+            ),
+            (
+                Chain::Change,
+                manager.change_address_manager(),
+                AddressType::Change,
+            ),
+        ] {
+            let last = m.index();
+            let base = derivation_base(
+                acc.account_kind().as_ref(),
+                d.account_index(),
+                d.cosigner_index(),
+                ty,
+            );
+            if let Ok(list) = m.get_range(0..last + 1) {
+                for (i, a) in list.into_iter().enumerate() {
+                    addresses.push(AddressRow {
+                        chain,
+                        index: i as u32,
+                        path: format!("{base}/{i}"),
+                        address: a.to_string(),
+                        balance: 0,
+                        utxos: 0,
+                    });
+                }
+            }
+        }
+    }
+    // Watch-only accounts expose their keys directly; HD ones only in their descriptor.
+    let xpub = match acc.xpub_keys() {
+        Some(keys) => keys.iter().map(|k| k.to_string(None)).collect(),
+        None => acc
+            .descriptor()
+            .ok()
+            .and_then(|d| {
+                d.properties
+                    .get(&AccountDescriptorProperty::XpubKeys)
+                    .cloned()
+            })
+            .map(|v| match v {
+                AccountDescriptorValue::XPubKeys(keys) => {
+                    keys.iter().map(|k| k.to_string(None)).collect()
+                }
+                _ => Vec::new(),
+            })
+            .unwrap_or_default(),
+    };
+    let balance = acc.balance().map(|b| BalanceView {
+        mature: b.mature,
+        pending: b.pending,
+        outgoing: b.outgoing,
+        mature_utxos: b.mature_utxo_count,
+        pending_utxos: b.pending_utxo_count,
+        stasis_utxos: b.stasis_utxo_count,
+    });
+    AccountView {
+        id: acc.id().to_string(),
+        name: acc.name(),
+        watch_only: kind.contains("watch"),
+        kind,
+        account_index,
+        key_id: acc.prv_key_data_id().ok().map(|k| k.to_string()),
+        balance,
+        receive_address: acc.receive_address().ok().map(|a| a.to_string()),
+        change_address: acc.change_address().ok().map(|a| a.to_string()),
+        xpub,
+        addresses,
+        utxos: Vec::new(),
+        utxos_truncated: false,
+    }
+}
+
+/// The path of a chain's addresses: the SDK's for the kinds it knows (which panics on
+/// others), relative to the extended key for a watch-only account.
+fn derivation_base(kind: &str, account_index: u64, cosigner: u32, ty: AddressType) -> String {
+    let chain = match ty {
+        AddressType::Receive => 0,
+        AddressType::Change => 1,
+    };
+    match kind {
+        "kaspa-bip32-standard" | "kaspa-legacy-standard" | "kaspa-multisig-standard" => {
+            build_derivate_path(&kind.into(), account_index, cosigner, ty)
+                .map(|p| p.to_string())
+                .unwrap_or_default()
+        }
+        _ => format!("xpub/{chain}"),
+    }
+}
+
+fn history_row(r: &TransactionRecord) -> HistoryRow {
+    let kind = match r.kind() {
+        TransactionKind::Reorg => HistoryKind::Reorg,
+        TransactionKind::Stasis => HistoryKind::Stasis,
+        TransactionKind::Batch => HistoryKind::Batch,
+        TransactionKind::Change => HistoryKind::Change,
+        TransactionKind::Incoming => HistoryKind::Incoming,
+        TransactionKind::Outgoing => HistoryKind::Outgoing,
+        TransactionKind::External => HistoryKind::External,
+        TransactionKind::TransferIncoming => HistoryKind::TransferIn,
+        TransactionKind::TransferOutgoing => HistoryKind::TransferOut,
+    };
+    let (fees, addresses) = match r.transaction_data() {
+        TransactionData::Reorg { utxo_entries, .. }
+        | TransactionData::Incoming { utxo_entries, .. }
+        | TransactionData::Stasis { utxo_entries, .. }
+        | TransactionData::External { utxo_entries, .. } => (
+            None,
+            utxo_entries
+                .iter()
+                .filter_map(|u| u.address.as_ref().map(|a| a.to_string()))
+                .collect(),
+        ),
+        TransactionData::Batch { fees, .. }
+        | TransactionData::Outgoing { fees, .. }
+        | TransactionData::TransferIncoming { fees, .. }
+        | TransactionData::TransferOutgoing { fees, .. } => (Some(*fees), Vec::new()),
+        TransactionData::Change { .. } => (None, Vec::new()),
+    };
+    let mut addresses: Vec<String> = addresses;
+    addresses.dedup();
+    HistoryRow {
+        txid: r.id().to_string(),
+        kind,
+        value: r.value(),
+        fees,
+        block_daa_score: r.block_daa_score(),
+        time_ms: r.unixtime_msec(),
+        addresses,
+    }
+}
+
+impl WalletRegistry {
+    /// For the tests: an account's id by its BIP44 index.
+    #[cfg(test)]
+    fn account_by_index(&self, file: &str, index: u64) -> Option<String> {
+        let handle = self.handle(file).ok()?;
+        handle
+            .wallet
+            .active_accounts()
+            .collect()
+            .into_iter()
+            .find(|a| {
+                a.clone()
+                    .as_derivation_capable()
+                    .ok()
+                    .map(|d| d.account_index())
+                    == Some(index)
+            })
+            .map(|a| a.id().to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_names() {
+        assert_eq!(file_name_for("My Savings!"), "my-savings");
+        assert_eq!(file_name_for("  "), "wallet");
+        assert_eq!(file_name_for("a__b"), "a-b");
+    }
+
+    #[test]
+    fn mnemonics() {
+        let m = generate_mnemonic(24).unwrap();
+        assert_eq!(m.split_whitespace().count(), 24);
+        validate_mnemonic(&m).unwrap();
+        validate_mnemonic(&m.to_uppercase()).unwrap();
+        assert!(validate_mnemonic("abandon abandon").is_err());
+        let m = generate_mnemonic(12).unwrap();
+        assert_eq!(m.split_whitespace().count(), 12);
+    }
+
+    #[test]
+    fn coin_control_selection() {
+        assert!(CoinControl::Auto.selected().is_empty());
+        let o = Outpoint {
+            txid: "ab".repeat(32),
+            index: 1,
+        };
+        assert_eq!(CoinControl::Exactly(vec![o.clone()]).selected(), [o]);
+    }
+
+    #[test]
+    fn create_wallet_is_redacted() {
+        let c = CreateWallet {
+            title: "t".into(),
+            wallet_secret: Secret::from("hunter2"),
+            mnemonic: Secret::from("abandon"),
+            passphrase: None,
+            accounts: 1,
+        };
+        let s = format!("{c:?}");
+        assert!(!s.contains("hunter2") && !s.contains("abandon"));
+    }
+
+    const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    /// The SDK's storage folder is a process global: every test using it shares one.
+    fn test_folder() -> PathBuf {
+        static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap().keep();
+            unsafe {
+                kaspa_wallet_core::storage::local::set_default_storage_folder(
+                    dir.to_string_lossy().to_string(),
+                )
+            }
+            .unwrap();
+            dir
+        })
+        .clone()
+    }
+
+    /// The BIP44 address `m/44'/111111'/<account>'/<chain>/<index>` derived here with
+    /// kaspa-bip32 alone, to check the SDK's paths (hardened down to the account).
+    fn reference_address(account: u32, chain: u32, index: u32) -> String {
+        use kaspa_bip32::{ExtendedPrivateKey, SecretKey};
+        let seed = Mnemonic::new(PHRASE, Language::English)
+            .unwrap()
+            .to_seed("");
+        let xprv = ExtendedPrivateKey::<SecretKey>::new(seed).unwrap();
+        let path = format!("m/44'/111111'/{account}'/{chain}/{index}")
+            .parse()
+            .unwrap();
+        let child = xprv.derive_path(&path).unwrap();
+        let (xonly, _) = child.public_key().public_key().x_only_public_key();
+        Address::new(
+            kaspa_addresses::Prefix::Testnet,
+            kaspa_addresses::Version::PubKey,
+            &xonly.serialize(),
+        )
+        .to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn create_derive_reopen() {
+        let folder = test_folder();
+        let app = Arc::new(RwLock::new(App::default()));
+        let reg = WalletRegistry::with_folder(app.clone(), "testnet-10".into(), folder.clone());
+        let file = reg
+            .create(CreateWallet {
+                title: "Test Wallet".into(),
+                wallet_secret: Secret::from("pw"),
+                mnemonic: Secret::from(PHRASE.to_uppercase()),
+                passphrase: None,
+                accounts: 2,
+            })
+            .await
+            .unwrap();
+        assert_eq!(file, "test-wallet");
+        assert!(folder.join("test-wallet.wallet").exists());
+
+        let view = app.read().await.wallets.open.get(&file).cloned().unwrap();
+        assert_eq!(view.accounts.len(), 2);
+        assert_eq!(view.keys.len(), 1);
+        let a0 = &view.accounts[0];
+        assert_eq!(a0.account_index, Some(0));
+        assert_eq!(
+            a0.receive_address.as_deref(),
+            Some(reference_address(0, 0, 0).as_str())
+        );
+        assert_eq!(
+            a0.change_address.as_deref(),
+            Some(reference_address(0, 1, 0).as_str())
+        );
+        assert_eq!(a0.addresses[0].path, "m/44'/111111'/0'/0/0");
+        assert_eq!(
+            view.accounts[1].receive_address.as_deref(),
+            Some(reference_address(1, 0, 0).as_str())
+        );
+        assert!(!a0.xpub.is_empty());
+
+        // The next receive address is index 1 of the receive chain.
+        let id0 = reg.account_by_index(&file, 0).unwrap();
+        let next = reg.new_address(&file, &id0, Chain::Receive).await.unwrap();
+        assert_eq!(next, reference_address(0, 0, 1));
+        let next = reg.new_address(&file, &id0, Chain::Change).await.unwrap();
+        assert_eq!(next, reference_address(0, 1, 1));
+        let view = app.read().await.wallets.open.get(&file).cloned().unwrap();
+        let rows = &view.account(&id0).unwrap().addresses;
+        assert_eq!(rows.len(), 4);
+        assert!(
+            rows.iter().any(|r| r.chain == Chain::Change
+                && r.index == 1
+                && r.path == "m/44'/111111'/0'/1/1")
+        );
+
+        // A third account goes to the next free index.
+        let key = view.keys[0].id.clone();
+        reg.create_account(
+            &file,
+            Secret::from("pw"),
+            &key,
+            None,
+            Some("Savings".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        let view = app.read().await.wallets.open.get(&file).cloned().unwrap();
+        let a2 = view
+            .accounts
+            .iter()
+            .find(|a| a.account_index == Some(2))
+            .unwrap();
+        assert_eq!(a2.display_name(), "Savings");
+        assert_eq!(
+            a2.receive_address.as_deref(),
+            Some(reference_address(2, 0, 0).as_str())
+        );
+
+        // A second process can't open it while it is open here.
+        assert!(reg.lock_file(&file).is_err());
+
+        reg.close(&file).await.unwrap();
+        assert!(app.read().await.wallets.open.is_empty());
+        assert!(reg.open(&file, Secret::from("wrong")).await.is_err());
+        assert!(!reg.is_open(&file));
+        reg.open(&file, Secret::from("pw")).await.unwrap();
+        let view = app.read().await.wallets.open.get(&file).cloned().unwrap();
+        assert_eq!(view.accounts.len(), 3);
+        // The derivation indices were kept.
+        assert_eq!(view.account(&id0).unwrap().addresses.len(), 4);
+        assert!(
+            reg.list()
+                .await
+                .unwrap()
+                .iter()
+                .any(|f| f.file == file && f.title.as_deref() == Some("Test Wallet"))
+        );
+
+        // A watch-only account from the first account's xpub derives the same addresses.
+        let xpub = view.account(&id0).unwrap().xpub[0].clone();
+        reg.import_xpub(&file, Secret::from("pw"), Some("Watch".into()), xpub)
+            .await
+            .unwrap();
+        let view = app.read().await.wallets.open.get(&file).cloned().unwrap();
+        let watch = view.accounts.iter().find(|a| a.watch_only).unwrap();
+        assert_eq!(
+            watch.receive_address.as_deref(),
+            Some(reference_address(0, 0, 0).as_str())
+        );
+
+        // Freezing is kept beside the wallet.
+        let o = Outpoint {
+            txid: "ef".repeat(32),
+            index: 0,
+        };
+        reg.set_frozen(&file, &id0, vec![o.clone()], true)
+            .await
+            .unwrap();
+        assert!(reg.frozen(&file, &id0).contains(&o));
+
+        reg.close_all().await;
+        reg.delete(&file).await.unwrap();
+        assert!(!folder.join("test-wallet.wallet").exists());
+    }
+
+    #[test]
+    fn destinations() {
+        assert!(WalletRegistry::destination(&SendTarget::Outputs(vec![]), None).is_err());
+        assert!(
+            WalletRegistry::destination(&SendTarget::Outputs(vec![("nope".into(), 1)]), None)
+                .is_err()
+        );
+        assert!(matches!(
+            WalletRegistry::destination(&SendTarget::Consolidate, None).unwrap(),
+            PaymentDestination::Change
+        ));
+    }
+}

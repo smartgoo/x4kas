@@ -19,4 +19,5 @@ pub mod polling;
 pub mod query;
 pub mod rpc;
 pub mod tx_inspect;
+pub mod wallet;
 pub mod watch;

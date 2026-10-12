@@ -5,7 +5,7 @@
 //! opt-in data the address index keeps (full payloads, redeem scripts), how long it
 //! keeps data (shortening it asks first) and the width of its time slabs (applied by a
 //! Resync). Reset: wipe
-//! everything the app keeps under `~/.x4kas` (but exports and logs) and relaunch it; the GUI
+//! everything the app keeps under `~/.x4kas` (but wallets, exports and logs) and relaunch it; the GUI
 //! closes through its usual shutdown first (`SettingsPage::reset_requested`), and
 //! `main` deletes and relaunches once the window and runtime are gone.
 
@@ -299,7 +299,7 @@ impl SettingsPage {
                 ui.label(format!("  • {item}"));
             }
             ui.add_space(4.0);
-            ui.label(RichText::new("Exported files and logs are kept.").weak());
+            ui.label(RichText::new("Wallets, exported files and logs are kept.").weak());
             ui.add_space(8.0);
             if ui
                 .add(danger_button("Reset and restart"))
@@ -327,7 +327,7 @@ impl SettingsPage {
         let open = modal_window(ctx, window, close, |ui| {
             ui.label(
                 "All settings, watchlists, labels, saved queries and the index are deleted \
-                 and the app restarts. Exported files and logs are kept.",
+                 and the app restarts. Wallets, exported files and logs are kept.",
             );
             ui.add_space(4.0);
             ui.label(RichText::new("This can't be undone.").color(theme::ERROR));

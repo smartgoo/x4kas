@@ -7,6 +7,7 @@ mod labels;
 mod logs;
 mod query;
 mod rpc;
+mod wallet;
 mod watch;
 mod watchlist;
 
@@ -22,6 +23,7 @@ use crate::labels::LabelsCommand;
 use crate::logs::LogsCommand;
 use crate::query::QueryCommand;
 use crate::rpc::RpcCall;
+use crate::wallet::WalletCommand;
 use crate::watch::WatchArgs;
 use crate::watchlist::WatchlistCommand;
 
@@ -105,6 +107,11 @@ pub enum Command {
         cmd: LabelsCommand,
     },
     /// Run, save and explain queries over the address index; needs no node
+    /// HD wallets: create, accounts, addresses, UTXOs, send
+    Wallet {
+        #[command(subcommand)]
+        cmd: WalletCommand,
+    },
     #[command(after_help = query::AFTER_HELP)]
     Query {
         #[command(subcommand)]
@@ -128,6 +135,7 @@ async fn main() -> Result<()> {
         Command::Labels { cmd } => labels::run(cmd).await,
         Command::Logs { cmd } => logs::run(cmd).await,
         Command::Query { cmd } => query::run(url, &args.network, cmd).await,
+        Command::Wallet { cmd } => wallet::run(url, &args.network, cmd).await,
     }
 }
 
@@ -181,6 +189,75 @@ fn log_config(args: &Args, settings: &LogSettings) -> LogConfig {
 mod tests {
     use super::*;
     use x4kas_core::config::Retention;
+
+    #[test]
+    fn wallet_commands_parse() {
+        use crate::wallet::{SendArgs, UtxoCommand, WalletCommand};
+        let parse = |argv: &[&str]| {
+            let mut full = vec!["x4kas-cli"];
+            full.extend_from_slice(argv);
+            Args::try_parse_from(full)
+        };
+        let args = parse(&[
+            "wallet",
+            "send",
+            "--wallet",
+            "w",
+            "--account",
+            "1",
+            "kaspa:qq",
+            "1.5",
+            "--to",
+            "kaspa:qr",
+            "2",
+            "--utxo",
+            "ab:0",
+            "--prefer",
+            "--priority",
+            "--yes",
+        ])
+        .unwrap();
+        let Command::Wallet {
+            cmd:
+                WalletCommand::Send(SendArgs {
+                    target,
+                    address,
+                    amount,
+                    more,
+                    utxos,
+                    prefer,
+                    fees,
+                    yes,
+                    ..
+                }),
+        } = args.command
+        else {
+            panic!("not a send");
+        };
+        assert_eq!(
+            (target.wallet.as_deref(), target.account.as_deref()),
+            (Some("w"), Some("1"))
+        );
+        assert_eq!((address.as_str(), amount.as_str()), ("kaspa:qq", "1.5"));
+        assert_eq!(more, ["kaspa:qr", "2"]);
+        assert_eq!(utxos, ["ab:0"]);
+        assert!(prefer && yes && fees.priority);
+        // --prefer needs --utxo; a fee rate and --priority exclude each other.
+        assert!(parse(&["wallet", "send", "a", "1", "--prefer"]).is_err());
+        assert!(parse(&["wallet", "send", "a", "1", "--priority", "--fee-rate", "2"]).is_err());
+        let args = parse(&["wallet", "utxo", "freeze", "ab:0", "cd:1"]).unwrap();
+        assert!(matches!(
+            args.command,
+            Command::Wallet { cmd: WalletCommand::Utxo { cmd: UtxoCommand::Freeze { ref outpoints, .. } } } if outpoints.len() == 2
+        ));
+        assert!(parse(&["wallet", "utxo", "freeze"]).is_err());
+        assert!(
+            parse(&["wallet", "create", "t", "--discover"]).is_err(),
+            "--discover needs --import"
+        );
+        assert!(parse(&["wallet", "create", "t", "--words", "18"]).is_err());
+        assert!(parse(&["wallet", "address", "rescan", "--depth", "500"]).is_ok());
+    }
 
     #[test]
     fn log_flags_override_the_settings() {

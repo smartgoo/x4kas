@@ -1,0 +1,1017 @@
+//! `x4kas-cli wallet …`: the HD wallets of `~/.x4kas/wallets/` (the GUI's), on rusty-kaspa's
+//! wallet SDK. Commands that read funds or send connect to the node (`--url`, else the
+//! public resolver) and wait for the wallet to sync. Passwords are read from the terminal
+//! without echo, or from `X4KAS_WALLET_SECRET` (and `X4KAS_WALLET_PASSPHRASE`) for scripts.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Result, anyhow, bail};
+use clap::{Subcommand, ValueEnum};
+use serde_json::json;
+use tokio::sync::RwLock;
+
+use x4kas_core::app::App;
+use x4kas_core::controller::RemoteTarget;
+use x4kas_core::format::{format_sompi_exact, parse_kas_to_sompi};
+use x4kas_core::wallet::{
+    AccountView, Chain, CoinControl, CreateWallet, OpenWalletView, Outpoint, Secret, SendDraft,
+    SendTarget, WalletRegistry, generate_mnemonic, validate_mnemonic,
+};
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum WalletCommand {
+    /// List the wallet files
+    List,
+    /// Create a wallet: a new mnemonic (printed once) or an imported one
+    Create {
+        /// The wallet's title
+        title: String,
+        /// Import an existing mnemonic (asked for) instead of making one
+        #[arg(long)]
+        import: bool,
+        /// Words in a new mnemonic
+        #[arg(long, default_value = "24", value_parser = ["12", "24"])]
+        words: String,
+        /// Protect the key with a BIP39 passphrase (asked for)
+        #[arg(long)]
+        passphrase: bool,
+        /// How many HD accounts to create (indices 0..N)
+        #[arg(long, default_value = "1", conflicts_with = "discover")]
+        accounts: u32,
+        /// With --import: look on the node for the mnemonic's funded accounts and create
+        /// up to the last one
+        #[arg(long, requires = "import")]
+        discover: bool,
+    },
+    /// Copy a .wallet file (kaspa-ng, kaspa-cli: ~/.kaspa/) into the wallets folder
+    ImportFile { path: PathBuf },
+    /// Rename a wallet
+    Rename { wallet: String, title: String },
+    /// Change a wallet's password
+    Passwd { wallet: String },
+    /// Move a wallet file to the wallets folder's trash
+    Rm { wallet: String },
+    /// Balances of every account
+    Balance {
+        #[arg(long)]
+        wallet: Option<String>,
+        #[arg(long, value_enum, default_value_t = Format::Table)]
+        format: Format,
+    },
+    /// Keys and HD accounts
+    Account {
+        #[command(subcommand)]
+        cmd: AccountCommand,
+    },
+    /// An account's derived addresses (receive and change chains)
+    Address {
+        #[command(subcommand)]
+        cmd: AddressCommand,
+    },
+    /// An account's UTXOs and their freeze marks
+    Utxo {
+        #[command(subcommand)]
+        cmd: UtxoCommand,
+    },
+    /// Send KAS from an account
+    Send(SendArgs),
+    /// Compound UTXOs back into the account (all spendable ones, or those given)
+    Consolidate {
+        #[command(flatten)]
+        target: Target,
+        /// Spend exactly these outpoints (txid:index, repeatable)
+        #[arg(long = "utxo", value_name = "OUTPOINT")]
+        utxos: Vec<String>,
+        #[command(flatten)]
+        fees: FeeArgs,
+        /// Don't ask for confirmation
+        #[arg(long)]
+        yes: bool,
+    },
+    /// An account's transaction history as the wallet recorded it
+    History {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, default_value = "50")]
+        limit: u64,
+        #[arg(long, value_enum, default_value_t = Format::Table)]
+        format: Format,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum AccountCommand {
+    /// The wallet's keys and accounts
+    List {
+        #[arg(long)]
+        wallet: Option<String>,
+    },
+    /// Create an HD account on a key, at the next free BIP44 index or a given one
+    Create {
+        #[arg(long)]
+        wallet: Option<String>,
+        /// The key (its id, or its position from 1); the first by default
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        /// The BIP44 account index (m/44'/111111'/<index>')
+        #[arg(long)]
+        index: Option<u64>,
+    },
+    /// Add a key (a mnemonic, asked for) to a wallet, with its first account
+    AddKey {
+        #[arg(long)]
+        wallet: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        passphrase: bool,
+        #[arg(long, default_value = "1")]
+        accounts: u32,
+    },
+    /// Add a watch-only account from an extended public key
+    ImportXpub {
+        xpub: String,
+        #[arg(long)]
+        wallet: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Rename an account
+    Rename {
+        #[command(flatten)]
+        target: Target,
+        name: String,
+    },
+    /// Print an account's extended public key
+    Xpub {
+        #[command(flatten)]
+        target: Target,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum AddressCommand {
+    /// The derived addresses with their paths and balances
+    List {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, value_enum)]
+        chain: Option<ChainArg>,
+        /// Only addresses holding funds
+        #[arg(long)]
+        funded: bool,
+        #[arg(long, value_enum, default_value_t = Format::Table)]
+        format: Format,
+    },
+    /// Derive the next receive (or change) address
+    New {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long)]
+        change: bool,
+    },
+    /// Scan the account's addresses for funds: by the gap window past the last used
+    /// address, or up to a derivation index on both chains
+    Rescan {
+        #[command(flatten)]
+        target: Target,
+        /// Scan up to this index on both chains
+        #[arg(long)]
+        depth: Option<u32>,
+        /// The gap window (addresses without funds before the scan stops)
+        #[arg(long)]
+        window: Option<usize>,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum UtxoCommand {
+    /// The account's UTXOs
+    List {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, value_enum, default_value_t = Format::Table)]
+        format: Format,
+    },
+    /// Freeze UTXOs: automatic selection won't spend them
+    Freeze {
+        #[command(flatten)]
+        target: Target,
+        #[arg(required = true, value_name = "OUTPOINT")]
+        outpoints: Vec<String>,
+    },
+    /// Unfreeze UTXOs
+    Unfreeze {
+        #[command(flatten)]
+        target: Target,
+        #[arg(required = true, value_name = "OUTPOINT")]
+        outpoints: Vec<String>,
+    },
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct Target {
+    /// The wallet (its file name); the only one when there is one
+    #[arg(long)]
+    pub wallet: Option<String>,
+    /// The account (its name, BIP44 index or id); the first by default
+    #[arg(long)]
+    pub account: Option<String>,
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct FeeArgs {
+    /// Sompi per gram of mass (see --priority for the node's estimate)
+    #[arg(long, conflicts_with = "priority")]
+    pub fee_rate: Option<f64>,
+    /// Pay the node's priority fee rate
+    #[arg(long)]
+    pub priority: bool,
+    /// An extra fee in KAS on the final transaction
+    #[arg(long, default_value = "0")]
+    pub priority_fee: String,
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct SendArgs {
+    #[command(flatten)]
+    pub target: Target,
+    /// The destination address
+    pub address: String,
+    /// The amount in KAS, or `max` for everything the inputs hold minus the fees
+    pub amount: String,
+    /// More outputs: `--to <address> <amount>` (repeatable)
+    #[arg(long = "to", num_args = 2, value_names = ["ADDRESS", "AMOUNT"])]
+    pub more: Vec<String>,
+    /// Spend these outpoints (txid:index, repeatable): exactly them, or with --prefer
+    /// first and then automatic selection
+    #[arg(long = "utxo", value_name = "OUTPOINT")]
+    pub utxos: Vec<String>,
+    #[arg(long, requires = "utxos")]
+    pub prefer: bool,
+    #[command(flatten)]
+    pub fees: FeeArgs,
+    /// A payload (hex) on the final transaction
+    #[arg(long)]
+    pub payload: Option<String>,
+    /// Don't ask for confirmation
+    #[arg(long)]
+    pub yes: bool,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Table,
+    Json,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainArg {
+    Receive,
+    Change,
+}
+
+const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct Session {
+    app: Arc<RwLock<App>>,
+    reg: Arc<WalletRegistry>,
+    url: Option<String>,
+    network: String,
+}
+
+fn kas(sompi: u64) -> String {
+    format_sompi_exact(sompi as i64)
+}
+
+fn secret_from_env_or_prompt(var: &str, prompt: &str) -> Result<Secret> {
+    if let Ok(v) = std::env::var(var) {
+        return Ok(Secret::from(v));
+    }
+    let s = rpassword::prompt_password(prompt)?;
+    Ok(Secret::from(s))
+}
+
+fn new_password() -> Result<Secret> {
+    if let Ok(v) = std::env::var("X4KAS_WALLET_SECRET") {
+        return Ok(Secret::from(v));
+    }
+    let a = rpassword::prompt_password("New wallet password: ")?;
+    if a.is_empty() {
+        bail!("the password can't be empty");
+    }
+    let b = rpassword::prompt_password("Again: ")?;
+    if a != b {
+        bail!("the passwords differ");
+    }
+    Ok(Secret::from(a))
+}
+
+fn passphrase(wanted: bool) -> Result<Option<Secret>> {
+    if !wanted {
+        return Ok(None);
+    }
+    secret_from_env_or_prompt("X4KAS_WALLET_PASSPHRASE", "BIP39 passphrase: ").map(Some)
+}
+
+fn confirm(question: &str) -> Result<bool> {
+    use std::io::Write;
+    eprint!("{question} [y/N] ");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
+}
+
+fn parse_amount(s: &str) -> Result<u64> {
+    let sompi = parse_kas_to_sompi(s).ok_or_else(|| anyhow!("`{s}` isn't a KAS amount"))?;
+    u64::try_from(sompi)
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| anyhow!("`{s}`: the amount must be positive"))
+}
+
+fn parse_outpoints(list: &[String]) -> Result<Vec<Outpoint>> {
+    list.iter()
+        .map(|s| s.parse::<Outpoint>().map_err(|e| anyhow!(e)))
+        .collect()
+}
+
+impl Session {
+    fn new(url: Option<&str>, network: &str) -> Self {
+        let app = Arc::new(RwLock::new(App::default()));
+        let reg = WalletRegistry::new(app.clone(), network.to_string());
+        Session {
+            app,
+            reg,
+            url: url.map(str::to_string),
+            network: network.to_string(),
+        }
+    }
+
+    /// Check the node answers (the wallet's own client retries quietly), then point the
+    /// wallets at it.
+    async fn connect(&self) -> Result<()> {
+        let probe = x4kas_core::rpc::client::RpcManager::new(
+            self.url.as_deref(),
+            &self.network,
+            self.app.clone(),
+        )?;
+        probe.connect_once(Duration::from_secs(20)).await?;
+        let _ = probe.disconnect().await;
+        self.reg
+            .set_target(Some(RemoteTarget {
+                url: self.url.clone(),
+                network: self.network.clone(),
+            }))
+            .await;
+        Ok(())
+    }
+
+    /// The wallet named, or the only one.
+    async fn pick(&self, wallet: Option<&str>) -> Result<String> {
+        let files = self.reg.list().await?;
+        match wallet {
+            Some(w) => files
+                .iter()
+                .find(|f| f.file == w || f.title.as_deref() == Some(w))
+                .map(|f| f.file.clone())
+                .ok_or_else(|| anyhow!("no wallet `{w}` (see `x4kas-cli wallet list`)")),
+            None => match files.as_slice() {
+                [only] => Ok(only.file.clone()),
+                [] => bail!("no wallet yet: create one with `x4kas-cli wallet create <title>`"),
+                _ => bail!("several wallets: pick one with --wallet"),
+            },
+        }
+    }
+
+    /// Open a wallet (asking for its password), and with `online` connect and sync.
+    async fn open(&self, wallet: Option<&str>, online: bool) -> Result<(String, Secret)> {
+        let file = self.pick(wallet).await?;
+        let secret =
+            secret_from_env_or_prompt("X4KAS_WALLET_SECRET", &format!("Password for `{file}`: "))?;
+        if online {
+            self.connect().await?;
+        }
+        self.reg.open(&file, secret.clone()).await?;
+        if online {
+            eprintln!("syncing with the node…");
+            self.reg.wait_ready(&file, SYNC_TIMEOUT).await?;
+            self.reg.refresh(&file).await;
+        }
+        Ok((file, secret))
+    }
+
+    async fn view(&self, file: &str) -> Result<OpenWalletView> {
+        self.app
+            .read()
+            .await
+            .wallets
+            .open
+            .get(file)
+            .cloned()
+            .ok_or_else(|| anyhow!("the wallet `{file}` isn't open"))
+    }
+
+    async fn account(&self, file: &str, account: Option<&str>) -> Result<AccountView> {
+        let view = self.view(file).await?;
+        let found = match account {
+            None => view.accounts.first(),
+            Some(a) => view.accounts.iter().find(|acc| {
+                acc.id == a
+                    || acc.name.as_deref() == Some(a)
+                    || acc.account_index.map(|i| i.to_string()).as_deref() == Some(a)
+            }),
+        };
+        found
+            .cloned()
+            .ok_or_else(|| anyhow!("no such account (see `x4kas-cli wallet account list`)"))
+    }
+
+    async fn close(&self) {
+        self.reg.close_all().await;
+    }
+}
+
+fn fee_rate(
+    fees: &FeeArgs,
+    rates: Option<x4kas_core::wallet::FeeRates>,
+) -> Result<(Option<f64>, u64)> {
+    let priority_fee = match fees.priority_fee.trim() {
+        "0" | "" => 0,
+        s => parse_amount(s)?,
+    };
+    let rate = if fees.priority {
+        rates.map(|r| r.priority)
+    } else {
+        fees.fee_rate
+    };
+    Ok((rate, priority_fee))
+}
+
+pub async fn run(url: Option<&str>, network: &str, cmd: WalletCommand) -> Result<()> {
+    x4kas_core::wallet::init_storage()?;
+    let s = Session::new(url, network);
+    let result = run_in(&s, cmd).await;
+    s.close().await;
+    result
+}
+
+async fn run_in(s: &Session, cmd: WalletCommand) -> Result<()> {
+    match cmd {
+        WalletCommand::List => {
+            for f in s.reg.list().await? {
+                match &f.title {
+                    Some(t) if t != &f.file => println!("{} | {t}", f.file),
+                    _ => println!("{}", f.file),
+                }
+            }
+            Ok(())
+        }
+        WalletCommand::Create {
+            title,
+            import,
+            words,
+            passphrase: want_passphrase,
+            accounts,
+            discover,
+        } => {
+            let mnemonic = if import {
+                let phrase = rpassword::prompt_password("Mnemonic (hidden): ")?;
+                validate_mnemonic(&phrase)?;
+                phrase
+            } else {
+                let phrase = generate_mnemonic(words.parse().unwrap_or(24))?;
+                eprintln!("Write these words down and keep them offline. They are shown once,");
+                eprintln!("and anyone who has them controls the funds:\n");
+                println!("{phrase}\n");
+                phrase
+            };
+            let passphrase = passphrase(want_passphrase)?;
+            let accounts = if discover {
+                s.connect().await?;
+                eprintln!("looking for funded accounts…");
+                let last = s
+                    .reg
+                    .discover(Secret::from(mnemonic.clone()), passphrase.clone(), 20, 5)
+                    .await?;
+                eprintln!("accounts 0..={last} will be created");
+                last + 1
+            } else {
+                accounts
+            };
+            let secret = new_password()?;
+            let file = s
+                .reg
+                .create(CreateWallet {
+                    title,
+                    wallet_secret: secret,
+                    mnemonic: Secret::from(mnemonic),
+                    passphrase,
+                    accounts,
+                })
+                .await?;
+            let view = s.view(&file).await?;
+            eprintln!("created `{file}` in {}", s.reg.folder().display());
+            for a in &view.accounts {
+                println!(
+                    "{} | {} | {}",
+                    a.display_name(),
+                    a.kind_label(),
+                    a.receive_address.as_deref().unwrap_or("—")
+                );
+            }
+            Ok(())
+        }
+        WalletCommand::ImportFile { path } => {
+            let file = s.reg.import_file(&path).await?;
+            println!("{file}");
+            Ok(())
+        }
+        WalletCommand::Rename { wallet, title } => {
+            let (file, secret) = s.open(Some(&wallet), false).await?;
+            s.reg.rename_wallet(&file, &title, secret).await
+        }
+        WalletCommand::Passwd { wallet } => {
+            let file = s.pick(Some(&wallet)).await?;
+            let old = rpassword::prompt_password(format!("Current password for `{file}`: "))?;
+            let old = Secret::from(old);
+            s.reg.open(&file, old.clone()).await?;
+            let new = new_password()?;
+            s.reg.change_secret(&file, old, new).await?;
+            eprintln!("password changed");
+            Ok(())
+        }
+        WalletCommand::Rm { wallet } => {
+            let file = s.pick(Some(&wallet)).await?;
+            if !confirm(&format!(
+                "Move `{file}` to the trash folder? Its keys go with it unless you have the mnemonic."
+            ))? {
+                bail!("cancelled");
+            }
+            s.reg.delete(&file).await?;
+            eprintln!("moved to {}", s.reg.folder().join("trash").display());
+            Ok(())
+        }
+        WalletCommand::Balance { wallet, format } => {
+            let (file, _) = s.open(wallet.as_deref(), true).await?;
+            let view = s.view(&file).await?;
+            if format == Format::Json {
+                let rows: Vec<_> = view
+                    .accounts
+                    .iter()
+                    .map(|a| {
+                        let b = a.balance.unwrap_or_default();
+                        json!({"account": a.id, "name": a.display_name(), "index": a.account_index,
+                               "mature": b.mature, "pending": b.pending, "outgoing": b.outgoing,
+                               "receive_address": a.receive_address})
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                for a in &view.accounts {
+                    let b = a.balance.unwrap_or_default();
+                    println!(
+                        "{} | {} KAS | pending {} | outgoing {} | {}",
+                        a.display_name(),
+                        kas(b.mature),
+                        kas(b.pending),
+                        kas(b.outgoing),
+                        a.receive_address.as_deref().unwrap_or("—")
+                    );
+                }
+                let t = view.total();
+                println!("total | {} KAS | pending {}", kas(t.mature), kas(t.pending));
+            }
+            Ok(())
+        }
+        WalletCommand::Account { cmd } => account(s, cmd).await,
+        WalletCommand::Address { cmd } => address(s, cmd).await,
+        WalletCommand::Utxo { cmd } => utxo(s, cmd).await,
+        WalletCommand::Send(args) => send(s, args).await,
+        WalletCommand::Consolidate {
+            target,
+            utxos,
+            fees,
+            yes,
+        } => {
+            let (file, secret) = s.open(target.wallet.as_deref(), true).await?;
+            let acc = s.account(&file, target.account.as_deref()).await?;
+            let rates = s.reg.fee_rates().await.ok();
+            let (fee_rate, priority_fee) = fee_rate(&fees, rates)?;
+            let coins = if utxos.is_empty() {
+                CoinControl::Auto
+            } else {
+                CoinControl::Exactly(parse_outpoints(&utxos)?)
+            };
+            let draft = SendDraft {
+                account: acc.id.clone(),
+                target: SendTarget::Consolidate,
+                fee_rate,
+                priority_fee,
+                payload: None,
+                coins,
+            };
+            execute(s, &file, &acc, draft, secret, yes).await
+        }
+        WalletCommand::History {
+            target,
+            limit,
+            format,
+        } => {
+            let (file, _) = s.open(target.wallet.as_deref(), false).await?;
+            let acc = s.account(&file, target.account.as_deref()).await?;
+            let (rows, total) = s.reg.history(&file, &acc.id, 0, limit).await?;
+            if format == Format::Json {
+                let rows: Vec<_> = rows
+                    .iter()
+                    .map(|r| json!({"txid": r.txid, "kind": r.kind.label(), "value": r.value, "fees": r.fees,
+                                    "block_daa_score": r.block_daa_score, "time_ms": r.time_ms, "addresses": r.addresses}))
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"total": total, "rows": rows}))?
+                );
+            } else {
+                for r in &rows {
+                    let time = r
+                        .time_ms
+                        .map(x4kas_core::format::format_utc)
+                        .unwrap_or_else(|| format!("DAA {}", r.block_daa_score));
+                    println!(
+                        "{time} | {} | {} KAS | {}",
+                        r.kind.label(),
+                        kas(r.value),
+                        r.txid
+                    );
+                }
+                eprintln!("{} of {total} records", rows.len());
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn account(s: &Session, cmd: AccountCommand) -> Result<()> {
+    match cmd {
+        AccountCommand::List { wallet } => {
+            let (file, _) = s.open(wallet.as_deref(), false).await?;
+            let view = s.view(&file).await?;
+            for (i, k) in view.keys.iter().enumerate() {
+                println!(
+                    "key {} | {} | {}{}",
+                    i + 1,
+                    k.name.as_deref().unwrap_or("—"),
+                    k.id,
+                    if k.has_passphrase {
+                        " | passphrase"
+                    } else {
+                        ""
+                    }
+                );
+                for a in view
+                    .accounts
+                    .iter()
+                    .filter(|a| a.key_id.as_deref() == Some(&k.id))
+                {
+                    println!(
+                        "  {} | {} | index {} | {}",
+                        a.display_name(),
+                        a.kind_label(),
+                        a.account_index.map(|i| i.to_string()).unwrap_or("—".into()),
+                        a.id
+                    );
+                }
+            }
+            for a in view.accounts.iter().filter(|a| a.key_id.is_none()) {
+                println!("{} | {} | {}", a.display_name(), a.kind_label(), a.id);
+            }
+            Ok(())
+        }
+        AccountCommand::Create {
+            wallet,
+            key,
+            name,
+            index,
+        } => {
+            let (file, secret) = s.open(wallet.as_deref(), false).await?;
+            let view = s.view(&file).await?;
+            let k = match key.as_deref() {
+                None => view.keys.first(),
+                Some(k) => view
+                    .keys
+                    .iter()
+                    .enumerate()
+                    .find(|(i, kv)| kv.id == k || (i + 1).to_string() == k)
+                    .map(|(_, kv)| kv),
+            }
+            .ok_or_else(|| anyhow!("no such key (see `x4kas-cli wallet account list`)"))?
+            .clone();
+            let pass = passphrase(k.has_passphrase)?;
+            let id = s
+                .reg
+                .create_account(&file, secret, &k.id, pass, name, index)
+                .await?;
+            let view = s.view(&file).await?;
+            if let Some(a) = view.account(&id) {
+                println!(
+                    "{} | index {} | {}",
+                    a.display_name(),
+                    a.account_index.unwrap_or(0),
+                    a.receive_address.as_deref().unwrap_or("—")
+                );
+            }
+            Ok(())
+        }
+        AccountCommand::AddKey {
+            wallet,
+            name,
+            passphrase: want,
+            accounts,
+        } => {
+            let (file, secret) = s.open(wallet.as_deref(), false).await?;
+            let phrase = rpassword::prompt_password("Mnemonic (hidden): ")?;
+            validate_mnemonic(&phrase)?;
+            let pass = passphrase(want)?;
+            s.reg
+                .add_key(&file, secret, Secret::from(phrase), pass, name, accounts)
+                .await?;
+            eprintln!("key added");
+            Ok(())
+        }
+        AccountCommand::ImportXpub { xpub, wallet, name } => {
+            let (file, secret) = s.open(wallet.as_deref(), false).await?;
+            s.reg.import_xpub(&file, secret, name, xpub).await?;
+            eprintln!("watch-only account added");
+            Ok(())
+        }
+        AccountCommand::Rename { target, name } => {
+            let (file, secret) = s.open(target.wallet.as_deref(), false).await?;
+            let acc = s.account(&file, target.account.as_deref()).await?;
+            s.reg
+                .rename_account(&file, &acc.id, Some(name), secret)
+                .await
+        }
+        AccountCommand::Xpub { target } => {
+            let (file, _) = s.open(target.wallet.as_deref(), false).await?;
+            let acc = s.account(&file, target.account.as_deref()).await?;
+            if acc.xpub.is_empty() {
+                bail!("this account has no extended public key");
+            }
+            for x in &acc.xpub {
+                println!("{x}");
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn address(s: &Session, cmd: AddressCommand) -> Result<()> {
+    match cmd {
+        AddressCommand::List {
+            target,
+            chain,
+            funded,
+            format,
+        } => {
+            let (file, _) = s.open(target.wallet.as_deref(), true).await?;
+            let acc = s.account(&file, target.account.as_deref()).await?;
+            let rows: Vec<_> = acc
+                .addresses
+                .iter()
+                .filter(|r| match chain {
+                    Some(ChainArg::Receive) => r.chain == Chain::Receive,
+                    Some(ChainArg::Change) => r.chain == Chain::Change,
+                    None => true,
+                })
+                .filter(|r| !funded || r.balance > 0)
+                .collect();
+            if format == Format::Json {
+                let rows: Vec<_> = rows
+                    .iter()
+                    .map(|r| json!({"chain": r.chain.label(), "index": r.index, "path": r.path, "address": r.address,
+                                    "balance": r.balance, "utxos": r.utxos}))
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                for r in rows {
+                    println!(
+                        "{} | {} | {} | {} KAS | {} UTXOs",
+                        r.chain.label(),
+                        r.path,
+                        r.address,
+                        kas(r.balance),
+                        r.utxos
+                    );
+                }
+            }
+            Ok(())
+        }
+        AddressCommand::New { target, change } => {
+            let (file, _) = s.open(target.wallet.as_deref(), false).await?;
+            let acc = s.account(&file, target.account.as_deref()).await?;
+            let chain = if change {
+                Chain::Change
+            } else {
+                Chain::Receive
+            };
+            println!("{}", s.reg.new_address(&file, &acc.id, chain).await?);
+            Ok(())
+        }
+        AddressCommand::Rescan {
+            target,
+            depth,
+            window,
+        } => {
+            let (file, _) = s.open(target.wallet.as_deref(), true).await?;
+            let acc = s.account(&file, target.account.as_deref()).await?;
+            s.reg.rescan(&file, &acc.id, window, depth).await?;
+            let acc = s.account(&file, Some(&acc.id)).await?;
+            let b = acc.balance.unwrap_or_default();
+            eprintln!(
+                "{} receive and {} change addresses, {} KAS",
+                acc.addresses
+                    .iter()
+                    .filter(|r| r.chain == Chain::Receive)
+                    .count(),
+                acc.addresses
+                    .iter()
+                    .filter(|r| r.chain == Chain::Change)
+                    .count(),
+                kas(b.mature + b.pending)
+            );
+            Ok(())
+        }
+    }
+}
+
+async fn utxo(s: &Session, cmd: UtxoCommand) -> Result<()> {
+    match cmd {
+        UtxoCommand::List { target, format } => {
+            let (file, _) = s.open(target.wallet.as_deref(), true).await?;
+            let acc = s.account(&file, target.account.as_deref()).await?;
+            if format == Format::Json {
+                let rows: Vec<_> = acc
+                    .utxos
+                    .iter()
+                    .map(|u| json!({"outpoint": u.outpoint.to_string(), "address": u.address,
+                                    "chain": u.chain.map(|(c, i)| format!("{} {i}", c.label())),
+                                    "amount": u.amount, "block_daa_score": u.block_daa_score,
+                                    "coinbase": u.is_coinbase, "state": u.state.label(), "frozen": u.frozen}))
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                for u in &acc.utxos {
+                    println!(
+                        "{} | {} KAS | {}{} | {} | {}",
+                        u.outpoint,
+                        kas(u.amount),
+                        u.state.label(),
+                        if u.frozen { " | frozen" } else { "" },
+                        u.chain
+                            .map(|(c, i)| format!("{} {i}", c.label()))
+                            .unwrap_or_default(),
+                        u.address
+                    );
+                }
+                eprintln!(
+                    "{} UTXOs{}",
+                    acc.utxos.len(),
+                    if acc.utxos_truncated {
+                        " (truncated)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            Ok(())
+        }
+        UtxoCommand::Freeze { target, outpoints } => freeze(s, target, outpoints, true).await,
+        UtxoCommand::Unfreeze { target, outpoints } => freeze(s, target, outpoints, false).await,
+    }
+}
+
+async fn freeze(s: &Session, target: Target, outpoints: Vec<String>, frozen: bool) -> Result<()> {
+    let outpoints = parse_outpoints(&outpoints)?;
+    let (file, _) = s.open(target.wallet.as_deref(), false).await?;
+    let acc = s.account(&file, target.account.as_deref()).await?;
+    let n = outpoints.len();
+    s.reg.set_frozen(&file, &acc.id, outpoints, frozen).await?;
+    eprintln!(
+        "{} {n} UTXO{}",
+        if frozen { "froze" } else { "unfroze" },
+        if n == 1 { "" } else { "s" }
+    );
+    Ok(())
+}
+
+async fn send(s: &Session, args: SendArgs) -> Result<()> {
+    let (file, secret) = s.open(args.target.wallet.as_deref(), true).await?;
+    let acc = s.account(&file, args.target.account.as_deref()).await?;
+    if acc.watch_only {
+        bail!("a watch-only account can't send");
+    }
+    let target = if args.amount.eq_ignore_ascii_case("max") {
+        if !args.more.is_empty() {
+            bail!("`max` sends to one address only");
+        }
+        SendTarget::Max(args.address.clone())
+    } else {
+        let mut outputs = vec![(args.address.clone(), parse_amount(&args.amount)?)];
+        for pair in args.more.chunks(2) {
+            outputs.push((pair[0].clone(), parse_amount(&pair[1])?));
+        }
+        SendTarget::Outputs(outputs)
+    };
+    let coins = match (args.utxos.is_empty(), args.prefer) {
+        (true, _) => CoinControl::Auto,
+        (false, false) => CoinControl::Exactly(parse_outpoints(&args.utxos)?),
+        (false, true) => CoinControl::Prefer(parse_outpoints(&args.utxos)?),
+    };
+    let payload = match &args.payload {
+        Some(hex) => Some(decode_hex(hex)?),
+        None => None,
+    };
+    let rates = s.reg.fee_rates().await.ok();
+    let (fee_rate, priority_fee) = fee_rate(&args.fees, rates)?;
+    let draft = SendDraft {
+        account: acc.id.clone(),
+        target,
+        fee_rate,
+        priority_fee,
+        payload,
+        coins,
+    };
+    execute(s, &file, &acc, draft, secret, args.yes).await
+}
+
+fn decode_hex(s: &str) -> Result<Vec<u8>> {
+    let s = s.trim();
+    if !s.len().is_multiple_of(2) {
+        bail!("the payload isn't hex");
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| anyhow!("the payload isn't hex")))
+        .collect()
+}
+
+/// Preview, confirm and send a draft.
+async fn execute(
+    s: &Session,
+    file: &str,
+    acc: &AccountView,
+    draft: SendDraft,
+    secret: Secret,
+    yes: bool,
+) -> Result<()> {
+    let preview = s.reg.estimate(file, &draft).await?;
+    eprintln!("from      {} ({file})", acc.display_name());
+    match &draft.target {
+        SendTarget::Outputs(o) => {
+            for (a, v) in o {
+                eprintln!("to        {a} | {} KAS", kas(*v));
+            }
+        }
+        SendTarget::Max(a) => eprintln!("to        {a} | {} KAS (max)", kas(preview.amount)),
+        SendTarget::Consolidate => {
+            eprintln!("to        the account's change address (consolidate)")
+        }
+    }
+    eprintln!("fees      {} KAS", kas(preview.fees));
+    eprintln!(
+        "inputs    {} UTXOs in {} transaction{}",
+        preview.utxos,
+        preview.transactions,
+        if preview.transactions == 1 {
+            ""
+        } else {
+            "s (compounding first)"
+        }
+    );
+    if !yes && !confirm("Send?")? {
+        bail!("cancelled");
+    }
+    let view = s.view(file).await?;
+    let has_passphrase = acc
+        .key_id
+        .as_ref()
+        .and_then(|k| view.keys.iter().find(|kv| &kv.id == k))
+        .is_some_and(|k| k.has_passphrase);
+    let pass = passphrase(has_passphrase)?;
+    let (txids, fees, _) = s.reg.send(file, &draft, secret, pass).await?;
+    for t in &txids {
+        println!("{t}");
+    }
+    eprintln!(
+        "submitted {} transaction{}, fees {} KAS",
+        txids.len(),
+        if txids.len() == 1 { "" } else { "s" },
+        kas(fees)
+    );
+    Ok(())
+}

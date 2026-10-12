@@ -10,7 +10,7 @@ use super::widgets::{command_key, modal_window, section_title};
 fn shortcuts(ctx: &egui::Context) -> Vec<(String, &'static str)> {
     let cmd = command_key(ctx);
     vec![
-        ("1 – 6".to_string(), "Switch tab"),
+        ("1 – 7".to_string(), "Switch tab"),
         (
             "Ctrl+Tab / Ctrl+Shift+Tab".to_string(),
             "Next / previous tab",

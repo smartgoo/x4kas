@@ -29,7 +29,7 @@ pub fn open_folder(path: &Path) -> std::io::Result<()> {
 
 /// Reset the app: delete everything in the data directory (settings, connection,
 /// watchlists, labels, saved queries, the index, the GUI's window state) but the
-/// exports and the logs. Run it with nothing open on the directory: the GUI does after its window
+/// exports, the logs and the wallets (keys are never deleted by a reset). Run it with nothing open on the directory: the GUI does after its window
 /// closed and its runtime stopped. Refuses, deleting nothing, while another x4kas
 /// process has an index open; otherwise deletes all it can and says what it couldn't.
 pub fn reset_data_dir() -> std::result::Result<(), String> {
@@ -40,7 +40,14 @@ pub fn reset_data_dir() -> std::result::Result<(), String> {
             path.display()
         ));
     }
-    let failed = clear_dir(&data_dir(), &[EXPORTS_DIR, crate::logging::LOGS_DIR]);
+    let failed = clear_dir(
+        &data_dir(),
+        &[
+            EXPORTS_DIR,
+            crate::logging::LOGS_DIR,
+            crate::wallet::WALLETS_DIR,
+        ],
+    );
     if failed.is_empty() {
         return Ok(());
     }

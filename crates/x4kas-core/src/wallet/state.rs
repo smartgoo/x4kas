@@ -1,0 +1,519 @@
+//! What the frontends show of the wallets: plain views built from the SDK's types by
+//! the registry ([`super::WalletRegistry`]), kept in `App.wallets`. No secret is ever
+//! stored here.
+
+use std::collections::BTreeMap;
+
+/// A wallet file in the wallets folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalletFile {
+    /// The file's name without its extension: the wallet's identity.
+    pub file: String,
+    pub title: Option<String>,
+}
+
+impl WalletFile {
+    pub fn display_name(&self) -> &str {
+        self.title
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .unwrap_or(&self.file)
+    }
+}
+
+/// A BIP32 key (a mnemonic) a wallet holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyView {
+    /// The key's id as hex.
+    pub id: String,
+    pub name: Option<String>,
+    /// Whether it needs a BIP39 passphrase (the payment secret) to sign.
+    pub has_passphrase: bool,
+}
+
+/// An account's balance in sompi.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BalanceView {
+    pub mature: u64,
+    pub pending: u64,
+    pub outgoing: u64,
+    pub mature_utxos: usize,
+    pub pending_utxos: usize,
+    pub stasis_utxos: usize,
+}
+
+/// The receive or change chain of an HD account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Chain {
+    Receive,
+    Change,
+}
+
+impl Chain {
+    pub fn label(self) -> &'static str {
+        match self {
+            Chain::Receive => "receive",
+            Chain::Change => "change",
+        }
+    }
+}
+
+/// One derived address of an account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressRow {
+    pub chain: Chain,
+    pub index: u32,
+    /// The full derivation path (`m/44'/111111'/0'/0/3`).
+    pub path: String,
+    pub address: String,
+    /// Sompi held in the account's UTXOs on this address.
+    pub balance: u64,
+    pub utxos: usize,
+}
+
+/// Where a UTXO stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UtxoState {
+    /// Spendable.
+    Mature,
+    /// Not yet past the maturity period (a fresh coinbase is in stasis first).
+    Pending,
+    Stasis,
+    /// Spent by a transaction of ours the node hasn't confirmed yet.
+    Spending,
+}
+
+impl UtxoState {
+    pub fn label(self) -> &'static str {
+        match self {
+            UtxoState::Mature => "mature",
+            UtxoState::Pending => "pending",
+            UtxoState::Stasis => "stasis",
+            UtxoState::Spending => "spending",
+        }
+    }
+}
+
+/// One unspent output of an account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UtxoRow {
+    pub outpoint: Outpoint,
+    pub address: String,
+    /// The address's place in the account (`receive 3`), when it is one of its own.
+    pub chain: Option<(Chain, u32)>,
+    pub amount: u64,
+    pub block_daa_score: u64,
+    pub is_coinbase: bool,
+    pub state: UtxoState,
+    /// On the account's freeze list: automatic selection never spends it.
+    pub frozen: bool,
+}
+
+/// A transaction output: the transaction id (hex) and the output's index.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Outpoint {
+    pub txid: String,
+    pub index: u32,
+}
+
+impl std::fmt::Display for Outpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.txid, self.index)
+    }
+}
+
+impl std::str::FromStr for Outpoint {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (txid, index) = s
+            .rsplit_once(':')
+            .ok_or_else(|| format!("`{s}` isn't an outpoint (txid:index)"))?;
+        if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("`{txid}` isn't a transaction id"));
+        }
+        let index = index
+            .parse()
+            .map_err(|_| format!("`{index}` isn't an output index"))?;
+        Ok(Outpoint {
+            txid: txid.to_ascii_lowercase(),
+            index,
+        })
+    }
+}
+
+/// An account of an open wallet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountView {
+    /// The account id as hex.
+    pub id: String,
+    pub name: Option<String>,
+    /// The SDK's account kind (`kaspa-bip32-standard`, `kaspa-bip32-watch-standard`, …).
+    pub kind: String,
+    /// The BIP44 account index (`m/44'/111111'/<index>'`), for HD accounts.
+    pub account_index: Option<u64>,
+    /// The key it derives from (none for a watch-only account).
+    pub key_id: Option<String>,
+    pub watch_only: bool,
+    pub balance: Option<BalanceView>,
+    pub receive_address: Option<String>,
+    pub change_address: Option<String>,
+    /// The account's extended public key(s), for watch-only use elsewhere.
+    pub xpub: Vec<String>,
+    pub addresses: Vec<AddressRow>,
+    /// Every UTXO of the account (capped at [`MAX_UTXO_ROWS`]).
+    pub utxos: Vec<UtxoRow>,
+    pub utxos_truncated: bool,
+}
+
+impl AccountView {
+    pub fn display_name(&self) -> String {
+        match (&self.name, self.account_index) {
+            (Some(n), _) if !n.is_empty() => n.clone(),
+            (_, Some(i)) => format!("Account {i}"),
+            _ => format!("Account {}", &self.id[..self.id.len().min(8)]),
+        }
+    }
+
+    pub fn kind_label(&self) -> &'static str {
+        kind_label(&self.kind)
+    }
+
+    pub fn is_hd(&self) -> bool {
+        self.account_index.is_some()
+    }
+}
+
+/// A short name for an SDK account kind.
+pub fn kind_label(kind: &str) -> &'static str {
+    match kind {
+        "kaspa-bip32-standard" => "HD (BIP44)",
+        "kaspa-bip32-watch-standard" => "HD watch-only",
+        "kaspa-legacy-standard" => "legacy",
+        "kaspa-multisig-standard" => "multisig",
+        "kaspa-keypair-standard" => "keypair",
+        _ => "other",
+    }
+}
+
+/// The most UTXO rows kept per account.
+pub const MAX_UTXO_ROWS: usize = 5_000;
+
+/// Where the wallet's UTXO tracking stands with its node.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SyncView {
+    /// No node to talk to.
+    #[default]
+    Offline,
+    Connecting,
+    /// Connected, waiting for the node to sync.
+    NodeSyncing,
+    Synced,
+    /// The node has no UTXO index (`--utxoindex`): the wallet can't track funds there.
+    NoUtxoIndex,
+    Error(String),
+}
+
+impl SyncView {
+    pub fn label(&self) -> String {
+        match self {
+            SyncView::Offline => "offline".into(),
+            SyncView::Connecting => "connecting".into(),
+            SyncView::NodeSyncing => "node syncing".into(),
+            SyncView::Synced => "synced".into(),
+            SyncView::NoUtxoIndex => "node has no UTXO index".into(),
+            SyncView::Error(e) => format!("error: {e}"),
+        }
+    }
+}
+
+/// An open wallet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenWalletView {
+    pub file: WalletFile,
+    pub network: String,
+    pub keys: Vec<KeyView>,
+    pub accounts: Vec<AccountView>,
+    pub sync: SyncView,
+    /// The node's DAA score as the wallet last saw it.
+    pub daa_score: Option<u64>,
+}
+
+impl OpenWalletView {
+    pub fn account(&self, id: &str) -> Option<&AccountView> {
+        self.accounts.iter().find(|a| a.id == id)
+    }
+
+    pub fn total(&self) -> BalanceView {
+        let mut t = BalanceView::default();
+        for b in self.accounts.iter().filter_map(|a| a.balance) {
+            t.mature += b.mature;
+            t.pending += b.pending;
+            t.outgoing += b.outgoing;
+            t.mature_utxos += b.mature_utxos;
+            t.pending_utxos += b.pending_utxos;
+            t.stasis_utxos += b.stasis_utxos;
+        }
+        t
+    }
+}
+
+/// The kind of a wallet history record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryKind {
+    Incoming,
+    Outgoing,
+    Batch,
+    Change,
+    External,
+    Reorg,
+    Stasis,
+    TransferIn,
+    TransferOut,
+}
+
+impl HistoryKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            HistoryKind::Incoming => "incoming",
+            HistoryKind::Outgoing => "outgoing",
+            HistoryKind::Batch => "batch",
+            HistoryKind::Change => "change",
+            HistoryKind::External => "external",
+            HistoryKind::Reorg => "reorg",
+            HistoryKind::Stasis => "stasis",
+            HistoryKind::TransferIn => "transfer in",
+            HistoryKind::TransferOut => "transfer out",
+        }
+    }
+
+    pub fn is_incoming(self) -> bool {
+        matches!(
+            self,
+            HistoryKind::Incoming | HistoryKind::External | HistoryKind::TransferIn
+        )
+    }
+}
+
+/// A transaction of an account, as the wallet recorded it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryRow {
+    pub txid: String,
+    pub kind: HistoryKind,
+    /// What it moved, in sompi (received, or sent without the change).
+    pub value: u64,
+    pub fees: Option<u64>,
+    pub block_daa_score: u64,
+    pub time_ms: Option<u64>,
+    /// The outputs' addresses (incoming) or the payment's destinations (outgoing).
+    pub addresses: Vec<String>,
+}
+
+/// A page of an account's history.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HistoryPage {
+    pub rows: Vec<HistoryRow>,
+    /// Records the wallet holds for the account in all.
+    pub total: u64,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+/// What a draft send would do: the SDK's generator run without signing.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SendPreview {
+    /// The amount the destination gets (for a "Max" send, everything minus the fees).
+    pub amount: u64,
+    pub fees: u64,
+    pub mass: u64,
+    pub transactions: usize,
+    /// The UTXOs consumed, all transactions together.
+    pub utxos: usize,
+    /// The amount the selected UTXOs hold (for coin control).
+    pub selected_total: Option<u64>,
+}
+
+impl SendPreview {
+    /// More than one transaction: the inputs are first compounded.
+    pub fn is_batch(&self) -> bool {
+        self.transactions > 1
+    }
+}
+
+/// The send in progress or last finished, per open wallet.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum SendStatus {
+    #[default]
+    Idle,
+    Estimating,
+    Estimated(SendPreview),
+    EstimateFailed(String),
+    Sending {
+        submitted: usize,
+    },
+    Sent {
+        txids: Vec<String>,
+        fees: u64,
+        amount: u64,
+    },
+    Failed(String),
+}
+
+/// A wallet event worth telling the user (a toast).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WalletNotice {
+    pub seq: u64,
+    pub wallet: String,
+    pub account: Option<String>,
+    pub text: String,
+    pub txid: Option<String>,
+}
+
+/// Fee levels from the node's estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FeeRates {
+    pub low: f64,
+    pub normal: f64,
+    pub priority: f64,
+}
+
+/// Everything the frontends show of the wallets (`App.wallets`).
+#[derive(Debug, Clone, Default)]
+pub struct WalletsState {
+    /// The wallet files in the wallets folder.
+    pub files: Vec<WalletFile>,
+    /// Open wallets by file name.
+    pub open: BTreeMap<String, OpenWalletView>,
+    /// The wallet the Wallet tab shows.
+    pub selected: Option<String>,
+    /// The account the Wallet tab shows, per wallet.
+    pub selected_account: BTreeMap<String, String>,
+    /// An operation in progress (opening, creating, scanning…), by wallet file ("" for
+    /// none in particular).
+    pub busy: BTreeMap<String, String>,
+    /// The last failed operation, for the frontends to show (and clear).
+    pub error: Option<String>,
+    /// The last finished operation worth a line ("Account created").
+    pub notice: Option<String>,
+    /// The send per wallet.
+    pub send: BTreeMap<String, SendStatus>,
+    /// History pages by (wallet, account).
+    pub history: BTreeMap<(String, String), HistoryPage>,
+    /// A mnemonic generated for the create wizard: shown once, then cleared.
+    pub generated_mnemonic: Option<GeneratedMnemonic>,
+    /// The highest account index a discovery found used, for the import wizard.
+    pub discovery: Option<DiscoveryResult>,
+    pub fee_rates: Option<FeeRates>,
+    /// Events to toast; the GUI shows those past the last `seq` it saw.
+    pub notices: Vec<WalletNotice>,
+    pub notice_seq: u64,
+    /// Why the wallets folder couldn't be used, if so.
+    pub storage_error: Option<String>,
+}
+
+/// A fresh mnemonic for the create wizard. Its `Drop` zeroizes the phrase.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GeneratedMnemonic {
+    pub request: u64,
+    pub phrase: String,
+}
+
+impl std::fmt::Debug for GeneratedMnemonic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeneratedMnemonic")
+            .field("request", &self.request)
+            .field("phrase", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for GeneratedMnemonic {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.phrase);
+    }
+}
+
+/// What an account discovery found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryResult {
+    pub request: u64,
+    /// The last account index with activity, if any.
+    pub last_account_index: Option<u64>,
+    pub error: Option<String>,
+}
+
+impl WalletsState {
+    pub fn selected_wallet(&self) -> Option<&OpenWalletView> {
+        self.selected.as_ref().and_then(|f| self.open.get(f))
+    }
+
+    pub fn selected_account_of(&self, file: &str) -> Option<&AccountView> {
+        let wallet = self.open.get(file)?;
+        match self.selected_account.get(file) {
+            Some(id) => wallet.account(id).or(wallet.accounts.first()),
+            None => wallet.accounts.first(),
+        }
+    }
+
+    pub fn push_notice(&mut self, mut notice: WalletNotice) {
+        self.notice_seq += 1;
+        notice.seq = self.notice_seq;
+        self.notices.push(notice);
+        if self.notices.len() > 100 {
+            self.notices.remove(0);
+        }
+    }
+
+    /// Forget everything about a closed wallet.
+    pub fn forget(&mut self, file: &str) {
+        self.open.remove(file);
+        self.busy.remove(file);
+        self.send.remove(file);
+        self.history.retain(|(f, _), _| f != file);
+        if self.selected.as_deref() == Some(file) {
+            self.selected = self.open.keys().next().cloned();
+        }
+    }
+}
+
+/// Overwrite a string's bytes before it is freed.
+pub fn zeroize_string(s: &mut String) {
+    // SAFETY: zero bytes are valid UTF-8.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    s.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outpoint_round_trips() {
+        let txid = "ab".repeat(32);
+        let o: Outpoint = format!("{txid}:3").parse().unwrap();
+        assert_eq!(o.index, 3);
+        assert_eq!(o.to_string(), format!("{txid}:3"));
+        assert!("abc:1".parse::<Outpoint>().is_err());
+        assert!(format!("{txid}:x").parse::<Outpoint>().is_err());
+        assert!(txid.parse::<Outpoint>().is_err());
+    }
+
+    #[test]
+    fn generated_mnemonic_is_redacted() {
+        let m = GeneratedMnemonic {
+            request: 1,
+            phrase: "abandon ability able".into(),
+        };
+        assert!(!format!("{m:?}").contains("abandon"));
+    }
+
+    #[test]
+    fn zeroize_clears() {
+        let mut s = String::from("secret words");
+        zeroize_string(&mut s);
+        assert!(s.is_empty());
+    }
+}

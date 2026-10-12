@@ -144,6 +144,8 @@ pub enum UiCommand {
         min: Option<LogLevel>,
     },
     LogSearchCancel,
+    /// A wallet request: run in a task of its own, the outcome in `app.wallets`.
+    Wallet(crate::wallet::WalletCommand),
     /// Tear everything down; the sender is notified once state has been saved.
     Shutdown(oneshot::Sender<()>),
 }
@@ -176,6 +178,7 @@ impl UiCommand {
             UiCommand::LogFileFind { .. } => "LogFileFind",
             UiCommand::LogSearch { .. } => "LogSearch",
             UiCommand::LogSearchCancel => "LogSearchCancel",
+            UiCommand::Wallet(_) => "Wallet",
             UiCommand::Shutdown(_) => "Shutdown",
         }
     }
@@ -259,10 +262,19 @@ struct Controller {
     alerts_saved_rev: u64,
     /// `ControllerArgs::app_tasks`.
     app_tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// The open wallets. They outlive connection switches (rebound to the new node).
+    wallets: Arc<crate::wallet::WalletRegistry>,
+    wallet_estimates: Arc<crate::wallet::EstimateGenerations>,
+    /// Wallet requests in progress: not aborted by a switch (one may be writing a wallet
+    /// file), awaited on shutdown.
+    wallet_tasks: tokio::task::JoinSet<()>,
 }
 
 /// How a failed save of the alert history starts, so a later save clears it.
 const SAVE_ERROR: &str = "Couldn't save the alert history";
+
+/// How long shutdown waits for wallet requests in progress.
+const WALLET_PATIENCE: Duration = Duration::from_secs(10);
 
 /// How often the alert history is written when it changed.
 const ALERTS_SAVE_EVERY: Duration = Duration::from_secs(2);
@@ -274,7 +286,18 @@ pub fn spawn(
     args: ControllerArgs,
 ) -> CommandSender {
     let (tx, rx) = mpsc::unbounded_channel();
+    let wallet_network = match &args.remote {
+        Some(target) => target.network.clone(),
+        None => {
+            crate::config::ConnectionSettings::load()
+                .unwrap_or_default()
+                .network
+        }
+    };
     let controller = Controller {
+        wallets: crate::wallet::WalletRegistry::new(app.clone(), wallet_network),
+        wallet_estimates: Default::default(),
+        wallet_tasks: tokio::task::JoinSet::new(),
         app,
         refresh_interval_ms: args.refresh_interval_ms,
         backfill: args.backfill,
@@ -351,8 +374,12 @@ impl Controller {
             }
         };
         self.load_alerts(&network).await;
+        self.wallets.refresh_files().await;
         // Connect on startup if `--url` was given; otherwise wait for the user to pick.
         self.connect_remote().await;
+        if let Some(target) = self.remote.clone() {
+            self.wallets.set_target(Some(target)).await;
+        }
 
         let mut save_alerts = tokio::time::interval(ALERTS_SAVE_EVERY);
         save_alerts.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -397,11 +424,13 @@ impl Controller {
                     self.log_search(files, text, min).await
                 }
                 UiCommand::LogSearchCancel => self.log_cancel.search.store(true, Ordering::Relaxed),
+                UiCommand::Wallet(cmd) => self.wallet_command(cmd),
                 UiCommand::Shutdown(done) => {
                     tracing::info!("shutting down");
                     let started = Instant::now();
                     self.stop_app_tasks().await;
                     self.stop_log_tasks().await;
+                    self.stop_wallets().await;
                     self.stop_all().await;
                     self.save_alerts().await;
                     tracing::info!(ms = started.elapsed().as_millis() as u64, "shut down");
@@ -414,8 +443,33 @@ impl Controller {
         tracing::info!("frontend gone: stopping");
         self.stop_app_tasks().await;
         self.stop_log_tasks().await;
+        self.stop_wallets().await;
         self.stop_all().await;
         self.save_alerts().await;
+    }
+
+    /// Run a wallet request in a task of its own.
+    fn wallet_command(&mut self, cmd: crate::wallet::WalletCommand) {
+        tracing::debug!(command = cmd.kind(), "wallet command");
+        while self.wallet_tasks.try_join_next().is_some() {}
+        self.wallet_tasks.spawn(crate::wallet::commands::run(
+            self.wallets.clone(),
+            self.app.clone(),
+            self.wallet_estimates.clone(),
+            cmd,
+        ));
+    }
+
+    /// Let the wallet requests in progress finish (a send, a file being written), up to a
+    /// limit, then close every wallet.
+    async fn stop_wallets(&mut self) {
+        let wait = async { while self.wallet_tasks.join_next().await.is_some() {} };
+        if tokio::time::timeout(WALLET_PATIENCE, wait).await.is_err() {
+            tracing::warn!("wallet requests still running at shutdown: aborted");
+            self.wallet_tasks.abort_all();
+            while self.wallet_tasks.join_next().await.is_some() {}
+        }
+        self.wallets.close_all().await;
     }
 
     /// Abort the tasks that live as long as the app and wait for them to end.
@@ -507,14 +561,16 @@ impl Controller {
             "switching connection"
         );
         self.stop_all().await;
-        self.remote = Some(target);
+        self.remote = Some(target.clone());
         self.connect_remote().await;
+        self.wallets.set_target(Some(target)).await;
     }
 
     async fn disconnect(&mut self) {
         tracing::info!("disconnecting");
         self.stop_all().await;
         self.remote = None;
+        self.wallets.set_target(None).await;
     }
 
     /// Connect to `self.remote`. The chain stream (analytics and the address index)

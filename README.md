@@ -20,9 +20,10 @@ Two binaries are provided to support different modes of interaction:
 - **Address index**: local index of the chain with balances, history, counterparties, ownership clustering and peel chains
 - **Queries**: query builder and text language over transactions, blocks, payouts and addresses, with saved queries and alerts
 - **Watchlists**: named lists of addresses monitored in real time, with alert rules per list
+- **Wallet**: HD wallets on rusty-kaspa's wallet SDK: several open at once, BIP44 accounts with their receive and change addresses, address scanning, a UTXO view with freezing, and sends with automatic or manual UTXO selection
 - **RPC console**: 36 read-only node RPC methods with a JSON viewer
 - **Export**: CSV/JSON for transactions, flows, blocks and query results
-- **CLI**: `x4kas-cli` for headless RPC, indexing, queries, address lookups and watching
+- **CLI**: `x4kas-cli` for headless RPC, indexing, queries, address lookups, watching and wallets
 
 ## Getting Started
 
@@ -106,12 +107,23 @@ x4kas-cli watch --list Exchanges
 # Labels
 x4kas-cli labels set kaspa:qq... "My wallet"
 
+# Wallets (~/.x4kas/wallets/; passwords are asked for, or X4KAS_WALLET_SECRET)
+x4kas-cli wallet create "Savings" --words 24
+x4kas-cli --url ws://127.0.0.1:17110 wallet balance
+x4kas-cli wallet address list --chain receive
+x4kas-cli --url ws://127.0.0.1:17110 wallet utxo list
+x4kas-cli --url ws://127.0.0.1:17110 wallet send kaspa:qq... 12.5 --utxo <txid>:0
+
 # Logs
 x4kas-cli logs settings --level debug
 x4kas-cli logs tail -f --level warn
 ```
 
 Index-reading commands (`address`, `query run`) need the index to be free: they can't run while the GUI (connected to a node) or `index run` holds it. Run `x4kas-cli <command> --help` for details.
+
+## Wallets
+
+Wallets are rusty-kaspa wallet SDK files (the format kaspa-ng and kaspa-cli use), encrypted with their password, under `~/.x4kas/wallets/`. To use a kaspa-ng or kaspa-cli wallet, import a copy of its file from `~/.kaspa/`. Several wallets can be open at once. Each follows the node x4kas is connected to (a URL or the public resolver), which needs a UTXO index (`--utxoindex`), on a connection of its own. Accounts are BIP44 (`m/44'/111111'/<account>'`, hardened to the account, then `/<chain>/<index>`), so their extended public key can be imported elsewhere as a watch-only account. Frozen UTXOs are kept beside the wallet file (`<wallet>.coins.toml`) and only x4kas respects them. A reset never deletes the wallets.
 
 ## Logs
 
@@ -122,7 +134,7 @@ The GUI writes a log file per day to `~/.x4kas/logs/` (`x4kas.<date>.log`, the l
 - Historical charts for data
 - Embedded Kaspa node
 - Analysis against local node's RocksDB instance
-- Add Wallet functionality
+- Wallet: multisig accounts, PSKB signing, message signing
 - Full support for KCCs
 - SilverScript/Argent (no idea what this looks like yet but needs to be on roadmap :) )
 - Ecosystem integrations (Name services, messaging, etc)

@@ -2003,6 +2003,7 @@ impl WalletTab {
                                 WalletCommand::Send {
                                     file: file.clone(),
                                     draft: draft.clone(),
+                                    preview: preview.clone().unwrap_or_default(),
                                     wallet_secret: password.take(),
                                     payment_secret: needs_passphrase.then(|| passphrase.take()),
                                 },

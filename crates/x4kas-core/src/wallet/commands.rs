@@ -97,9 +97,11 @@ pub enum WalletCommand {
         draft: SendDraft,
         generation: u64,
     },
+    /// Sign and submit the send `preview` shows, as reviewed.
     Send {
         file: String,
         draft: SendDraft,
+        preview: SendPreview,
         wallet_secret: Secret,
         payment_secret: Option<Secret>,
     },
@@ -404,6 +406,7 @@ pub async fn run(
         WalletCommand::Send {
             file,
             draft,
+            preview,
             wallet_secret,
             payment_secret,
         } => {
@@ -416,7 +419,9 @@ pub async fn run(
                     .insert(file.clone(), SendStatus::Sending { submitted: 0 });
                 a.mark_dirty();
             }
-            let result = reg.send(&file, &draft, wallet_secret, payment_secret).await;
+            let result = reg
+                .send(&file, &draft, &preview, wallet_secret, payment_secret)
+                .await;
             let mut a = app.write().await;
             let status = match result {
                 Ok((txids, fees, amount)) => SendStatus::Sent {

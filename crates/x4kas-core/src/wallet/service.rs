@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures::TryStreamExt;
-use kaspa_addresses::Address;
+use kaspa_addresses::{Address, Prefix};
 use kaspa_bip32::{AddressType, Language, Mnemonic, WordCount};
 use kaspa_consensus_core::network::NetworkId;
 use kaspa_wallet_core::account::Account;
@@ -27,7 +27,9 @@ use kaspa_wallet_core::rpc::{DynRpcApi, Rpc};
 use kaspa_wallet_core::storage::keydata::PrvKeyDataVariantKind;
 use kaspa_wallet_core::storage::transaction::TransactionData;
 use kaspa_wallet_core::storage::{Binding, TransactionKind};
-use kaspa_wallet_core::tx::{Generator, GeneratorSettings, GeneratorSummary, Signer};
+use kaspa_wallet_core::tx::{
+    Generator, GeneratorSettings, GeneratorSummary, PendingTransaction, Signer,
+};
 use kaspa_wallet_core::utxo::{
     Maturity, NetworkParams, UtxoEntryReference, UtxoEntryReferenceExtension,
 };
@@ -45,9 +47,10 @@ use crate::controller::RemoteTarget;
 
 /// How long a refresh waits for more events before rebuilding the views.
 const REFRESH_DEBOUNCE: Duration = Duration::from_millis(400);
-/// How a "Max" send backs off when its payment costs more than measured.
-const MAX_BACKOFF_SOMPI: u64 = 10_000;
-const MAX_BACKOFF_TRIES: usize = 5;
+/// How a "Max" send's search first steps down from a consolidation's amount (doubling).
+const MAX_SEARCH_STEP_SOMPI: u64 = 1_000;
+/// The most generator runs a "Max" send's search makes.
+const MAX_SEARCH_RUNS: usize = 64;
 /// How long a one-off connection (account discovery) may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -196,6 +199,109 @@ impl Handle {
     }
 }
 
+/// A generator over a draft's inputs.
+struct Built {
+    generator: Generator,
+    /// What the candidate inputs hold.
+    total: u64,
+    /// The candidate inputs, in the order the generator takes them.
+    order: Vec<Outpoint>,
+}
+
+/// A generator run to its end.
+struct Generated {
+    summary: GeneratorSummary,
+    transactions: Vec<PendingTransaction>,
+    /// The account's UTXOs the transactions spend, in the generator's order.
+    inputs: Vec<Outpoint>,
+}
+
+/// How a send generated for signing differs from the one reviewed, if it does.
+fn review_mismatch(reviewed: &SendPreview, generated: &SendPreview) -> Option<String> {
+    let kas = crate::format::format_sompi_exact;
+    if generated.amount != reviewed.amount {
+        return Some(format!(
+            "amount {} KAS, reviewed {} KAS",
+            kas(generated.amount as i64),
+            kas(reviewed.amount as i64)
+        ));
+    }
+    if generated.fees != reviewed.fees {
+        return Some(format!(
+            "fees {} KAS, reviewed {} KAS",
+            kas(generated.fees as i64),
+            kas(reviewed.fees as i64)
+        ));
+    }
+    if generated.transactions != reviewed.transactions {
+        return Some(format!(
+            "{} transactions, reviewed {}",
+            generated.transactions, reviewed.transactions
+        ));
+    }
+    let a: BTreeSet<&Outpoint> = generated.inputs.iter().collect();
+    let b: BTreeSet<&Outpoint> = reviewed.inputs.iter().collect();
+    (a != b).then(|| "other inputs".to_string())
+}
+
+/// The largest amount in `1..total` that `leftover` says fits (`Some`: what it leaves
+/// over as change), searched from `start`. A leftover is tried on top of the payment;
+/// one of 0 may still hide change the generator added to the fees (too small for an
+/// output), so the search goes on up until it brackets the largest amount that fits.
+async fn search_max<F, Fut>(total: u64, start: u64, mut leftover: F) -> Result<u64>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<u64>>>,
+{
+    // The largest amount known to fit, and the smallest known not to (the fees are
+    // never zero, so the whole total doesn't).
+    let mut fits: Option<u64> = None;
+    let mut fails = total;
+    let mut up = MAX_SEARCH_STEP_SOMPI;
+    let mut down = MAX_SEARCH_STEP_SOMPI;
+    let mut amount = start.clamp(1, total.saturating_sub(1).max(1));
+    for _ in 0..MAX_SEARCH_RUNS {
+        match leftover(amount).await? {
+            Some(left) => {
+                fits = Some(amount);
+                let next = if left > 0 {
+                    amount + left
+                } else {
+                    let next = amount.saturating_add(up);
+                    up = up.saturating_mul(2);
+                    next
+                };
+                amount = if next < fails {
+                    next
+                } else {
+                    amount + (fails - amount) / 2
+                };
+            }
+            None => {
+                fails = amount;
+                amount = match fits {
+                    Some(f) => f + (fails - f) / 2,
+                    None => {
+                        let next = fails.saturating_sub(down);
+                        down = down.saturating_mul(2);
+                        next
+                    }
+                };
+            }
+        }
+        if amount == 0 {
+            bail!("the inputs don't cover the fees");
+        }
+        // Converged: nothing between what fits and what doesn't.
+        if let Some(f) = fits
+            && amount <= f
+        {
+            return Ok(f);
+        }
+    }
+    fits.ok_or_else(|| anyhow!("couldn't fit a max send to the inputs"))
+}
+
 /// The open wallets (owned by the controller, shared with its wallet tasks).
 pub struct WalletRegistry {
     app: Arc<RwLock<App>>,
@@ -206,6 +312,8 @@ pub struct WalletRegistry {
     /// The network a wallet opened offline uses (the last connection's).
     default_network: StdMutex<String>,
     request_seq: std::sync::atomic::AtomicU64,
+    /// One per account sending (`<file>/<account>`): see [`WalletRegistry::send_lock`].
+    send_locks: StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 fn err(e: impl std::fmt::Display) -> anyhow::Error {
@@ -229,6 +337,7 @@ impl WalletRegistry {
             target: Default::default(),
             default_network: StdMutex::new(default_network),
             request_seq: Default::default(),
+            send_locks: Default::default(),
         })
     }
 
@@ -990,11 +1099,12 @@ impl WalletRegistry {
                 let total = free.iter().map(|u| u.amount()).sum();
                 Ok((free, None, total))
             }
-            CoinControl::Exactly(_) => {
-                let chosen: Vec<_> = mature
-                    .into_iter()
-                    .filter(|u| selected.contains(&key(u)))
-                    .collect();
+            CoinControl::Exactly(order) => {
+                // In the order given: a reviewed send lists its inputs as the generator
+                // took them, so it generates the same transactions again.
+                let mut by_outpoint: HashMap<Outpoint, UtxoEntryReference> =
+                    mature.into_iter().map(|u| (key(&u), u)).collect();
+                let chosen: Vec<_> = order.iter().filter_map(|o| by_outpoint.remove(o)).collect();
                 if chosen.len() != selected.len() {
                     bail!(
                         "{} of the selected UTXOs aren't spendable now (pending, already spent or unknown)",
@@ -1025,8 +1135,15 @@ impl WalletRegistry {
         draft: &SendDraft,
         destination: PaymentDestination,
         signer: Option<Arc<Signer>>,
-    ) -> Result<(Generator, u64)> {
+    ) -> Result<Built> {
         let (iter, priority, total) = self.inputs(file, acc, &draft.coins)?;
+        // The generator takes the priority entries first, then the iterator's.
+        let order = priority
+            .iter()
+            .flatten()
+            .chain(iter.iter())
+            .map(outpoint_of)
+            .collect();
         let mut settings = GeneratorSettings::try_new_with_iterator(
             handle.network,
             Box::new(iter.into_iter()),
@@ -1043,45 +1160,109 @@ impl WalletRegistry {
         .map_err(err)?;
         settings.source_utxo_context = Some(acc.utxo_context().clone());
         let signer = signer.map(|s| s as Arc<dyn kaspa_wallet_core::tx::SignerT>);
-        Ok((
-            Generator::try_new(settings, signer, None).map_err(err)?,
+        Ok(Built {
+            generator: Generator::try_new(settings, signer, None).map_err(err)?,
             total,
-        ))
+            order,
+        })
     }
 
-    /// Run a generator without signing to the end: its summary.
-    async fn dry_run(generator: &Generator) -> Result<GeneratorSummary> {
-        let mut stream = generator.stream();
+    /// Run a generator to its end without signing or submitting anything.
+    async fn run_to_end(built: &Built) -> Result<Generated> {
+        let mut stream = built.generator.stream();
+        let mut transactions = Vec::new();
+        let mut spent = HashSet::new();
         while let Some(tx) = stream.try_next().await.map_err(err)? {
-            drop(tx);
+            spent.extend(tx.utxo_entries().values().map(outpoint_of));
+            transactions.push(tx);
         }
-        Ok(generator.summary())
+        // The account's UTXOs only: a batch also spends its own intermediate outputs.
+        let inputs = built
+            .order
+            .iter()
+            .filter(|o| spent.contains(*o))
+            .cloned()
+            .collect();
+        Ok(Generated {
+            summary: built.generator.summary(),
+            transactions,
+            inputs,
+        })
     }
 
-    /// For a "Max" send: what the inputs hold minus the fees of sending it all.
-    async fn max_amount(
+    /// For a "Max" send: what a payment of `amount` leaves over as change, or `None` when
+    /// the inputs don't cover it with its fees.
+    async fn max_leftover(
+        &self,
+        handle: &Handle,
+        file: &str,
+        acc: &Arc<dyn Account>,
+        draft: &SendDraft,
+        amount: u64,
+    ) -> Result<Option<u64>> {
+        let destination = Self::destination(handle.network, &draft.target, Some(amount))?;
+        let built = self.generator(handle, file, acc, draft, destination, None)?;
+        match Self::run_to_end(&built).await {
+            Ok(run) => Ok(Some(
+                built
+                    .total
+                    .saturating_sub(amount + run.summary.aggregate_fees),
+            )),
+            Err(e) => {
+                tracing::debug!("max send of {amount} doesn't fit: {e:#}");
+                Ok(None)
+            }
+        }
+    }
+
+    /// For a "Max" send: the largest amount the inputs pay with the fees. It starts from
+    /// a consolidation's fees (the payment's output may cost more or less mass than a
+    /// change output) and searches from there.
+    async fn fit_max(
         &self,
         handle: &Handle,
         file: &str,
         acc: &Arc<dyn Account>,
         draft: &SendDraft,
     ) -> Result<u64> {
-        let (generator, total) =
+        let consolidation =
             self.generator(handle, file, acc, draft, PaymentDestination::Change, None)?;
-        let summary = Self::dry_run(&generator).await?;
-        total
-            .checked_sub(summary.aggregate_fees)
+        let total = consolidation.total;
+        let fees = Self::run_to_end(&consolidation)
+            .await?
+            .summary
+            .aggregate_fees;
+        let amount = total
+            .checked_sub(fees)
             .filter(|a| *a > 0)
-            .ok_or_else(|| anyhow!("the inputs don't cover the fees"))
+            .ok_or_else(|| anyhow!("the inputs don't cover the fees"))?;
+        search_max(total, amount, |a| {
+            self.max_leftover(handle, file, acc, draft, a)
+        })
+        .await
     }
 
-    fn destination(target: &SendTarget, max: Option<u64>) -> Result<PaymentDestination> {
+    /// The outputs of a send, every address checked against the wallet's network.
+    fn destination(
+        network: NetworkId,
+        target: &SendTarget,
+        max: Option<u64>,
+    ) -> Result<PaymentDestination> {
+        let prefix = Prefix::from(network);
+        let parse = |a: &str| -> Result<Address> {
+            let address = Address::try_from(a.trim()).map_err(|e| anyhow!("{a}: {e}"))?;
+            if address.prefix != prefix {
+                bail!(
+                    "{a} is a {} address, but the wallet is on {network}",
+                    address.prefix
+                );
+            }
+            Ok(address)
+        };
         Ok(match target {
             SendTarget::Consolidate => PaymentDestination::Change,
             SendTarget::Max(address) => {
-                let address =
-                    Address::try_from(address.as_str()).map_err(|e| anyhow!("{address}: {e}"))?;
-                PaymentOutputs::from((address, max.unwrap_or(0))).into()
+                PaymentOutputs::from((parse(address)?, max.unwrap_or(0))).into()
             }
             SendTarget::Outputs(outputs) => {
                 if outputs.is_empty() {
@@ -1093,9 +1274,7 @@ impl WalletRegistry {
                         if *amount == 0 {
                             bail!("an output has no amount");
                         }
-                        let address =
-                            Address::try_from(a.as_str()).map_err(|e| anyhow!("{a}: {e}"))?;
-                        Ok(PaymentOutput::new(address, *amount))
+                        Ok(PaymentOutput::new(parse(a)?, *amount))
                     })
                     .collect::<Result<Vec<_>>>()?;
                 PaymentOutputs { outputs }.into()
@@ -1103,32 +1282,23 @@ impl WalletRegistry {
         })
     }
 
-    /// For a "Max" send: the largest amount whose payment the inputs cover. It starts
-    /// from a consolidation's fees and backs off when the payment's output costs more
-    /// mass (another script type).
-    async fn fit_max(
-        &self,
-        handle: &Handle,
-        file: &str,
-        acc: &Arc<dyn Account>,
-        draft: &SendDraft,
-    ) -> Result<u64> {
-        let mut amount = self.max_amount(handle, file, acc, draft).await?;
-        for _ in 0..MAX_BACKOFF_TRIES {
-            let destination = Self::destination(&draft.target, Some(amount))?;
-            let (generator, _) = self.generator(handle, file, acc, draft, destination, None)?;
-            match Self::dry_run(&generator).await {
-                Ok(_) => return Ok(amount),
-                Err(e) => {
-                    tracing::debug!("max send of {amount} doesn't fit: {e:#}");
-                    amount = amount
-                        .checked_sub(MAX_BACKOFF_SOMPI)
-                        .filter(|a| *a > 0)
-                        .ok_or_else(|| anyhow!("the inputs don't cover the fees"))?;
-                }
-            }
+    /// What a generator run does, as a preview.
+    fn preview(draft: &SendDraft, max: Option<u64>, total: u64, run: &Generated) -> SendPreview {
+        let summary = &run.summary;
+        let amount = match &draft.target {
+            SendTarget::Outputs(o) => o.iter().map(|(_, a)| a).sum(),
+            SendTarget::Max(_) => max.unwrap_or(0),
+            SendTarget::Consolidate => summary.final_transaction_amount.unwrap_or(0),
+        };
+        SendPreview {
+            amount,
+            fees: summary.aggregate_fees,
+            mass: summary.aggregate_mass,
+            transactions: summary.number_of_generated_transactions,
+            utxos: summary.aggregated_utxos,
+            selected_total: (!matches!(draft.coins, CoinControl::Auto)).then_some(total),
+            inputs: run.inputs.clone(),
         }
-        bail!("couldn't fit a max send to the inputs")
     }
 
     /// What a draft would do, without signing.
@@ -1138,52 +1308,76 @@ impl WalletRegistry {
             SendTarget::Max(_) => Some(self.fit_max(&handle, file, &acc, draft).await?),
             _ => None,
         };
-        let destination = Self::destination(&draft.target, max)?;
-        let (generator, total) = self.generator(&handle, file, &acc, draft, destination, None)?;
-        let summary = Self::dry_run(&generator).await?;
-        let amount = match &draft.target {
-            SendTarget::Outputs(o) => o.iter().map(|(_, a)| a).sum(),
-            SendTarget::Max(_) => max.unwrap_or(0),
-            SendTarget::Consolidate => summary.final_transaction_amount.unwrap_or(0),
-        };
-        Ok(SendPreview {
-            amount,
-            fees: summary.aggregate_fees,
-            mass: summary.aggregate_mass,
-            transactions: summary.number_of_generated_transactions,
-            utxos: summary.aggregated_utxos,
-            selected_total: (!matches!(draft.coins, CoinControl::Auto)).then_some(total),
-        })
+        let destination = Self::destination(handle.network, &draft.target, max)?;
+        let built = self.generator(&handle, file, &acc, draft, destination, None)?;
+        let run = Self::run_to_end(&built).await?;
+        Ok(Self::preview(draft, max, built.total, &run))
     }
 
-    /// Sign and submit a draft. Progress goes to `app.wallets.send`.
+    /// The lock that makes an account's sends one at a time, so two never pick the same
+    /// UTXOs before the first is registered as outgoing.
+    fn send_lock(&self, file: &str, account: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.send_locks
+            .lock()
+            .unwrap()
+            .entry(format!("{file}/{account}"))
+            .or_default()
+            .clone()
+    }
+
+    /// Sign and submit the send `reviewed` previews, and nothing else: its inputs, and
+    /// for a "Max" send its amount, are pinned, and it fails without submitting anything
+    /// when the transactions generated differ from the review (the UTXOs or the fee rate
+    /// changed). Progress goes to `app.wallets.send`.
     pub async fn send(
         &self,
         file: &str,
         draft: &SendDraft,
+        reviewed: &SendPreview,
         wallet_secret: Secret,
         payment_secret: Option<Secret>,
     ) -> Result<(Vec<String>, u64, u64)> {
         let (handle, acc) = self.account(file, &draft.account)?;
+        let lock = self.send_lock(file, &acc.id().to_string());
+        let _sending = lock.lock().await;
         if handle.wallet.try_rpc_api().is_none() || !handle.wallet.is_connected() {
             bail!("the wallet isn't connected to a node");
         }
+        if reviewed.inputs.is_empty() {
+            bail!("the reviewed send has no inputs; review it again");
+        }
+        let frozen = self.frozen(file, &acc.id().to_string());
+        let picked: BTreeSet<&Outpoint> = draft.coins.selected().iter().collect();
+        if reviewed
+            .inputs
+            .iter()
+            .any(|o| frozen.contains(o) && !picked.contains(o))
+        {
+            bail!("a UTXO of this send was frozen since the review; review it again");
+        }
+        let pinned = SendDraft {
+            coins: CoinControl::Exactly(reviewed.inputs.clone()),
+            target: match &draft.target {
+                SendTarget::Max(a) => SendTarget::Outputs(vec![(a.clone(), reviewed.amount)]),
+                t => t.clone(),
+            },
+            ..draft.clone()
+        };
         let keydata = acc
             .prv_key_data(wallet_secret)
             .await
             .map_err(|e| anyhow!("{e}"))?;
         let signer = Arc::new(Signer::new(acc.clone(), keydata, payment_secret));
-        let max = match &draft.target {
-            SendTarget::Max(_) => Some(self.fit_max(&handle, file, &acc, draft).await?),
-            _ => None,
-        };
-        let destination = Self::destination(&draft.target, max)?;
-        let (generator, _) =
-            self.generator(&handle, file, &acc, draft, destination, Some(signer))?;
+        let destination = Self::destination(handle.network, &pinned.target, None)?;
+        let built = self.generator(&handle, file, &acc, &pinned, destination, Some(signer))?;
+        let run = Self::run_to_end(&built).await?;
+        let generated = Self::preview(&pinned, None, built.total, &run);
+        if let Some(diff) = review_mismatch(reviewed, &generated) {
+            bail!("the send changed since the review ({diff}); review it again");
+        }
         let api = handle.wallet.rpc_api();
-        let mut stream = generator.stream();
         let mut txids = Vec::new();
-        while let Some(tx) = stream.try_next().await.map_err(err)? {
+        for tx in &run.transactions {
             tx.try_sign().map_err(err)?;
             let id = tx.try_submit(&api).await.map_err(err)?;
             tracing::debug!(txid = %id, "wallet transaction submitted");
@@ -1197,10 +1391,8 @@ impl WalletRegistry {
             );
             app.mark_dirty();
         }
-        let summary = generator.summary();
         tracing::info!(file, transactions = txids.len(), "wallet send submitted");
-        let amount = summary.final_transaction_amount.unwrap_or(0);
-        Ok((txids, summary.aggregate_fees, amount))
+        Ok((txids, generated.fees, generated.amount))
     }
 
     /// Wait until an open wallet is synced with its node and every account scanned (for
@@ -1339,7 +1531,8 @@ impl WalletRegistry {
         let api = wallet.try_rpc_api().filter(|_| wallet.is_connected());
         let mut accounts = Vec::new();
         let mut coin_file = CoinFile::load(&CoinFile::path(&self.folder, file)).unwrap_or_default();
-        let mut coins_changed = false;
+        // Per account, its UTXOs now, when frozen ones were spent.
+        let mut prune: Vec<(String, BTreeSet<Outpoint>)> = Vec::new();
         for acc in wallet.active_accounts().collect() {
             let id = acc.id().to_string();
             let frozen = coin_file.frozen(&id);
@@ -1353,11 +1546,17 @@ impl WalletRegistry {
                     positions.insert(a.to_string(), (Chain::Receive, 0));
                 }
             }
-            let mature: HashSet<Outpoint> = mature_entries(&acc).iter().map(outpoint_of).collect();
-            // Whether the list is the node's whole answer (not the mature ones alone).
-            let mut complete = false;
+            let mature_list = mature_entries(&acc);
+            let mature: HashSet<Outpoint> = mature_list.iter().map(outpoint_of).collect();
+            // With nothing pending, in stasis or claimed by an outgoing transaction, the
+            // mature list is every UTXO the account has, and the node isn't asked.
+            let settled = acc.balance().is_some_and(|b| {
+                b.pending_utxo_count == 0 && b.stasis_utxo_count == 0 && b.outgoing == 0
+            });
+            // Whether the list is every UTXO (not the mature ones alone).
+            let mut complete = settled;
             let entries: Vec<UtxoEntryReference> = match &api {
-                Some(api) => {
+                Some(api) if !settled => {
                     let addresses: Vec<Address> = positions
                         .keys()
                         .filter_map(|a| Address::try_from(a.as_str()).ok())
@@ -1369,11 +1568,11 @@ impl WalletRegistry {
                         }
                         Err(e) => {
                             tracing::debug!("wallet utxos: {e}");
-                            mature_entries(&acc)
+                            mature_list
                         }
                     }
                 }
-                None => mature_entries(&acc),
+                _ => mature_list,
             };
             let scanned = acc.balance().is_some();
             let mut rows: Vec<UtxoRow> = entries
@@ -1430,27 +1629,23 @@ impl WalletRegistry {
             }
             if complete && !frozen.is_empty() {
                 let unspent: BTreeSet<Outpoint> = rows.iter().map(|r| r.outpoint.clone()).collect();
-                coins_changed |= coin_file.retain_unspent(&id, &unspent);
+                if coin_file.retain_unspent(&id, &unspent) {
+                    prune.push((id.clone(), unspent));
+                }
             }
             view.utxos_truncated = rows.len() > MAX_UTXO_ROWS;
             rows.truncate(MAX_UTXO_ROWS);
             view.utxos = rows;
             accounts.push(view);
         }
-        if coins_changed {
+        if !prune.is_empty() {
+            // Applied to the file as it is now, so a freeze another process made since
+            // it was read here stays.
             let path = CoinFile::path(&self.folder, file);
-            let accounts: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
-            let keep = coin_file.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 CoinFile::update_file(&path, |f| {
-                    for a in &accounts {
-                        let frozen: Vec<Outpoint> = keep.frozen(a).into_iter().collect();
-                        let current: Vec<Outpoint> = f
-                            .frozen(a)
-                            .into_iter()
-                            .filter(|o| !frozen.contains(o))
-                            .collect();
-                        f.set_frozen(a, &current, false);
+                    for (account, unspent) in &prune {
+                        f.retain_unspent(account, unspent);
                     }
                 })
             })
@@ -1541,10 +1736,17 @@ impl WalletRegistry {
                         w.daa_score = Some(current_daa_score);
                     }
                 }
-                Events::Pending { record }
-                | Events::Maturity { record }
-                | Events::Reorg { record } => {
+                // A transaction is announced once: incoming and outgoing ones when first
+                // seen (`Pending`), a transfer from another account of the wallet when it
+                // arrives (it has no `Pending`), a reorg when it happens.
+                Events::Pending { record } | Events::Reorg { record } => {
                     if !record.is_change() {
+                        self.notice(&file, &record).await;
+                    }
+                    dirty = true;
+                }
+                Events::Maturity { record } => {
+                    if matches!(record.kind(), TransactionKind::TransferIncoming) {
                         self.notice(&file, &record).await;
                     }
                     dirty = true;
@@ -1563,18 +1765,12 @@ impl WalletRegistry {
     async fn notice(&self, file: &str, record: &TransactionRecord) {
         let row = history_row(record);
         let amount = crate::format::format_sompi_exact(row.value as i64);
-        let pending = !matches!(record.maturity(u64::MAX), Maturity::Confirmed)
-            || matches!(
-                record.transaction_data(),
-                TransactionData::Outgoing { .. } | TransactionData::Batch { .. }
-            ) && record.unixtime_msec().is_none();
         let text = match row.kind {
             k if k.is_incoming() => format!("Received {amount} KAS"),
             HistoryKind::Outgoing | HistoryKind::TransferOut => format!("Sent {amount} KAS"),
             HistoryKind::Reorg => format!("Reorg: {amount} KAS returned"),
             _ => return,
         };
-        let _ = pending;
         let account = match &record.binding() {
             Binding::Account(id) => Some(id.to_string()),
             _ => None,
@@ -1993,16 +2189,131 @@ mod tests {
         assert!(!folder.join("test-wallet.wallet").exists());
     }
 
+    fn address(prefix: Prefix) -> String {
+        Address::new(prefix, kaspa_addresses::Version::PubKey, &[7u8; 32]).to_string()
+    }
+
     #[test]
     fn destinations() {
-        assert!(WalletRegistry::destination(&SendTarget::Outputs(vec![]), None).is_err());
-        assert!(
-            WalletRegistry::destination(&SendTarget::Outputs(vec![("nope".into(), 1)]), None)
-                .is_err()
-        );
+        let mainnet = NetworkId::from_str("mainnet").unwrap();
+        let dest = |t: &SendTarget| WalletRegistry::destination(mainnet, t, None);
+        assert!(dest(&SendTarget::Outputs(vec![])).is_err());
+        assert!(dest(&SendTarget::Outputs(vec![("nope".into(), 1)])).is_err());
+        assert!(dest(&SendTarget::Outputs(vec![(address(Prefix::Mainnet), 0)])).is_err());
+        assert!(dest(&SendTarget::Outputs(vec![(address(Prefix::Mainnet), 1)])).is_ok());
         assert!(matches!(
-            WalletRegistry::destination(&SendTarget::Consolidate, None).unwrap(),
+            dest(&SendTarget::Consolidate).unwrap(),
             PaymentDestination::Change
         ));
+    }
+
+    #[test]
+    fn destinations_on_another_network_are_refused() {
+        let mainnet = NetworkId::from_str("mainnet").unwrap();
+        let testnet = address(Prefix::Testnet);
+        let e = WalletRegistry::destination(
+            mainnet,
+            &SendTarget::Outputs(vec![(testnet.clone(), 1)]),
+            None,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("kaspatest"), "{e}");
+        assert!(WalletRegistry::destination(mainnet, &SendTarget::Max(testnet), Some(1)).is_err());
+        let tn10 = NetworkId::from_str("testnet-10").unwrap();
+        assert!(
+            WalletRegistry::destination(
+                tn10,
+                &SendTarget::Outputs(vec![(address(Prefix::Testnet), 1)]),
+                None
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn review_mismatches() {
+        let op = |i| Outpoint {
+            txid: "ab".repeat(32),
+            index: i,
+        };
+        let reviewed = SendPreview {
+            amount: 100,
+            fees: 5,
+            transactions: 1,
+            inputs: vec![op(0), op(1)],
+            ..Default::default()
+        };
+        // The order of the inputs and coin control's total don't matter.
+        let same = SendPreview {
+            inputs: vec![op(1), op(0)],
+            selected_total: Some(1),
+            ..reviewed.clone()
+        };
+        assert_eq!(review_mismatch(&reviewed, &same), None);
+        for changed in [
+            SendPreview {
+                amount: 99,
+                ..reviewed.clone()
+            },
+            SendPreview {
+                fees: 6,
+                ..reviewed.clone()
+            },
+            SendPreview {
+                transactions: 2,
+                ..reviewed.clone()
+            },
+            SendPreview {
+                inputs: vec![op(0), op(2)],
+                ..reviewed.clone()
+            },
+        ] {
+            assert!(
+                review_mismatch(&reviewed, &changed).is_some(),
+                "{changed:?}"
+            );
+        }
+    }
+
+    /// A generator's fees as a model: a base fee, a change output costing more, change
+    /// below `dust` added to the fees.
+    fn model(total: u64, base: u64, change_cost: u64, dust: u64, a: u64) -> Option<u64> {
+        let rest = total.checked_sub(a)?.checked_sub(base)?;
+        if rest <= change_cost + dust {
+            Some(0)
+        } else {
+            Some(rest - change_cost)
+        }
+    }
+
+    async fn max_of(total: u64, start: u64, base: u64, change_cost: u64, dust: u64) -> u64 {
+        let runs = std::cell::Cell::new(0);
+        let found = search_max(total, start, |a| {
+            runs.set(runs.get() + 1);
+            std::future::ready(Ok(model(total, base, change_cost, dust, a)))
+        })
+        .await
+        .unwrap();
+        assert!(runs.get() <= MAX_SEARCH_RUNS, "{} runs", runs.get());
+        found
+    }
+
+    #[tokio::test]
+    async fn max_send_finds_the_largest_amount() {
+        let total = 50_000_000_000;
+        // Started below (a consolidation cost more), at, and above (it cost less).
+        for start in [total - 2_000, total - 5_000, total - 9_000, total - 300_000] {
+            for (base, change_cost, dust) in [(2_000, 500, 0), (2_000, 500, 20_000), (7_000, 0, 1)]
+            {
+                assert_eq!(
+                    max_of(total, start, base, change_cost, dust).await,
+                    total - base,
+                    "start {start}, base {base}, change {change_cost}, dust {dust}"
+                );
+            }
+        }
+        // Nothing fits.
+        let e = search_max(1_000, 500, |_| std::future::ready(Ok(None))).await;
+        assert!(e.is_err());
     }
 }

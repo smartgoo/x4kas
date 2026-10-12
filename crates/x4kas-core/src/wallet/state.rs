@@ -330,6 +330,9 @@ pub struct SendPreview {
     pub utxos: usize,
     /// The amount the selected UTXOs hold (for coin control).
     pub selected_total: Option<u64>,
+    /// The account's UTXOs the send spends, in the order the generator took them: the
+    /// send signs these and no others.
+    pub inputs: Vec<Outpoint>,
 }
 
 impl SendPreview {

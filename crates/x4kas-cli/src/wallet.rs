@@ -24,7 +24,8 @@ use x4kas_core::wallet::{
 pub enum WalletCommand {
     /// List the wallet files
     List,
-    /// Create a wallet: a new mnemonic (printed once) or an imported one
+    /// Create a wallet: a new mnemonic (shown once on the terminal, three words asked
+    /// back) or an imported one
     Create {
         /// The wallet's title
         title: String,
@@ -318,6 +319,58 @@ fn passphrase(wanted: bool) -> Result<Option<Secret>> {
     secret_from_env_or_prompt("X4KAS_WALLET_PASSPHRASE", "BIP39 passphrase: ").map(Some)
 }
 
+/// Show a new mnemonic on the terminal (never stdout, which may be a pipe or a log)
+/// and ask three of its words back, so the wallet isn't created before it is written
+/// down.
+fn show_new_mnemonic(phrase: &str) -> Result<()> {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stderr().is_terminal() || !std::io::stdin().is_terminal() {
+        bail!(
+            "a new mnemonic is only shown on a terminal; run this in one, or use --import with a mnemonic made elsewhere"
+        );
+    }
+    let words: Vec<&str> = phrase.split_whitespace().collect();
+    eprintln!("Write these words down and keep them offline. They are shown once,");
+    eprintln!("and anyone who has them controls the funds:\n");
+    for (i, row) in words.chunks(6).enumerate() {
+        let line: Vec<String> = row
+            .iter()
+            .enumerate()
+            .map(|(j, w)| format!("{:>2}. {w:<9}", i * 6 + j + 1))
+            .collect();
+        eprintln!("  {}", line.join(" "));
+    }
+    eprintln!();
+    for position in check_positions(words.len()) {
+        eprint!("Word #{}: ", position + 1);
+        std::io::stderr().flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if line.trim().to_lowercase() != words[position] {
+            bail!("word #{} doesn't match; nothing was created", position + 1);
+        }
+    }
+    Ok(())
+}
+
+/// Three distinct word positions to ask back, in order.
+fn check_positions(words: usize) -> Vec<usize> {
+    use std::hash::{BuildHasher, RandomState};
+    // RandomState is seeded from the OS: enough to pick which words to ask.
+    let seed = RandomState::new();
+    let mut picked: Vec<usize> = Vec::new();
+    let mut n = 0u64;
+    while picked.len() < 3.min(words) {
+        let p = (seed.hash_one(n) % words as u64) as usize;
+        if !picked.contains(&p) {
+            picked.push(p);
+        }
+        n += 1;
+    }
+    picked.sort_unstable();
+    picked
+}
+
 fn confirm(question: &str) -> Result<bool> {
     use std::io::Write;
     eprint!("{question} [y/N] ");
@@ -486,9 +539,7 @@ async fn run_in(s: &Session, cmd: WalletCommand) -> Result<()> {
                 phrase
             } else {
                 let phrase = generate_mnemonic(words.parse().unwrap_or(24))?;
-                eprintln!("Write these words down and keep them offline. They are shown once,");
-                eprintln!("and anyone who has them controls the funds:\n");
-                println!("{phrase}\n");
+                show_new_mnemonic(&phrase)?;
                 phrase
             };
             let passphrase = passphrase(want_passphrase)?;
@@ -1003,7 +1054,7 @@ async fn execute(
         .and_then(|k| view.keys.iter().find(|kv| &kv.id == k))
         .is_some_and(|k| k.has_passphrase);
     let pass = passphrase(has_passphrase)?;
-    let (txids, fees, _) = s.reg.send(file, &draft, secret, pass).await?;
+    let (txids, fees, _) = s.reg.send(file, &draft, &preview, secret, pass).await?;
     for t in &txids {
         println!("{t}");
     }

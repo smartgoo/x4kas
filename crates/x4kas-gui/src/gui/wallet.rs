@@ -987,23 +987,30 @@ impl WalletTab {
                 }
             }
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .small_button("Add key…")
-                    .on_hover_text("Add another recovery phrase to this wallet")
-                    .clicked()
-                {
-                    self.add_key_dialog();
-                }
-                if ui
-                    .small_button("Add watch-only…")
-                    .on_hover_text("Follow an account by its extended public key, without its keys")
-                    .clicked()
-                {
-                    self.add_watch_only_dialog();
-                }
-            });
+            ui.menu_button("Add…", |ui| self.add_menu(ui))
+                .response
+                .on_hover_text("Another recovery phrase, or a watch-only account");
         });
+    }
+
+    /// The "Add…" menu: another key, or a watch-only account.
+    fn add_menu(&mut self, ui: &mut Ui) {
+        if ui
+            .button("Add key…")
+            .on_hover_text("Add another recovery phrase to this wallet")
+            .clicked()
+        {
+            self.add_key_dialog();
+            ui.close();
+        }
+        if ui
+            .button("Add watch-only…")
+            .on_hover_text("Follow an account by its extended public key, without its keys")
+            .clicked()
+        {
+            self.add_watch_only_dialog();
+            ui.close();
+        }
     }
 
     /// The scope on show for a wallet: the one picked, else the wallet itself when it

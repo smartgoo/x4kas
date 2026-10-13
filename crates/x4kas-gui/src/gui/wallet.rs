@@ -25,7 +25,7 @@ use super::theme;
 use super::widgets::{
     CARD_GAP, address, address_bare, card, card_overhead, card_with_header, copy_value_of,
     danger_button, kv, kv_grid, kv_with, modal_window, page_table, placeholder, primary_button,
-    table_header, table_row_height, transaction_id, weighted_columns,
+    table_header, table_row_height, table_rows, transaction_id, weighted_columns,
 };
 use x4kas_core::app::{ActiveConnection, App};
 use x4kas_core::controller::{CommandSender, UiCommand};
@@ -1603,7 +1603,7 @@ impl WalletTab {
                     .column(Column::auto().at_least(110.0))
                     .column(Column::remainder().at_least(200.0));
                 table_header(table, &["Time", "Kind", "Amount", "Transaction"]).body(|body| {
-                    body.rows(row_height, rows.len(), |mut row| {
+                    table_rows(body, row_height, rows.len(), |row| {
                         let r = rows[row.index()];
                         row.col(|ui| {
                             history_time(ui, r);
@@ -1701,7 +1701,7 @@ impl WalletTab {
                 titles.push("USD");
             }
             table_header(table, &titles).body(|body| {
-                body.rows(row_height, n, |mut row| {
+                table_rows(body, row_height, n, |row| {
                     let a = &wallet.accounts[row.index()];
                     let frozen: u64 = a.utxos.iter().filter(|u| u.frozen).map(|u| u.amount).sum();
                     row.col(|ui| {
@@ -1810,7 +1810,7 @@ impl WalletTab {
                     .column(Column::remainder().at_least(160.0).clip(true));
                 table_header(table, &["Time", "Account", "Kind", "Amount", "Transaction"]).body(
                     |body| {
-                        body.rows(row_height, rows.len(), |mut row| {
+                        table_rows(body, row_height, rows.len(), |row| {
                             let (account, r) = &rows[row.index()];
                             row.col(|ui| {
                                 history_time(ui, r);
@@ -2411,7 +2411,7 @@ impl WalletTab {
                 .column(Column::auto().at_least(120.0))
                 .column(Column::auto().at_least(60.0));
             table_header(table, &["#", "Address", "Balance", "Used", "Label", ""]).body(|body| {
-                body.rows(row_height, rows.len(), |mut row| {
+                table_rows(body, row_height, rows.len(), |row| {
                     let r = rows[row.index()];
                     row.col(|ui| {
                         if current == Some(r.index) {
@@ -2723,7 +2723,7 @@ impl WalletTab {
                     ],
                 )
                 .body(|body| {
-                    body.rows(row_height, rows.len(), |mut row| {
+                    table_rows(body, row_height, rows.len(), |row| {
                         let r = rows[row.index()];
                         let is_current = current.as_deref() == Some(r.address.as_str());
                         row.col(|ui| {
@@ -3126,7 +3126,7 @@ impl WalletTab {
         let mut edit_label: Option<(String, Option<String>)> = None;
         let selection = &self.selection;
         table_header(table, &titles).body(|body| {
-            body.rows(row_height, rows.len(), |mut row| {
+            table_rows(body, row_height, rows.len(), |row| {
                 let (a, u) = rows[row.index()];
                 let mut on = selection
                     .get(&(file.to_string(), a.id.clone()))
@@ -4222,7 +4222,7 @@ impl WalletTab {
         }
         titles.push("");
         table_header(table, &titles).body(|body| {
-            body.rows(row_height, h.rows.len(), |mut row| {
+            table_rows(body, row_height, h.rows.len(), |row| {
                 let (a, r) = h.rows[row.index()];
                 row.col(|ui| {
                     history_time(ui, r);

@@ -21,6 +21,7 @@ use super::log_view::LogViewer;
 use super::theme;
 use super::widgets::{
     CARD_GAP, card, card_overhead, card_with_header, placeholder, table_header, table_row_height,
+    table_rows,
 };
 use x4kas_core::app::{App, OpenLogFile};
 use x4kas_core::controller::{CommandSender, UiCommand};
@@ -365,13 +366,13 @@ impl FileView {
             }
             table_header(table, &["Line", "Text"]).body(|body| {
                 if count == 0 {
-                    body.rows(row_height, 1, |mut row| {
+                    table_rows(body, row_height, 1, |row| {
                         row.col(|_| {});
                         row.col(|ui| placeholder(ui, "No lines match."));
                     });
                     return;
                 }
-                body.rows(row_height, count, |mut row| {
+                table_rows(body, row_height, count, |row| {
                     let index = row.index();
                     let line = line_at(index);
                     row.set_selected(self.selection.contains(line as u64));
@@ -702,14 +703,14 @@ impl SearchForm {
                 let mut picked = None;
                 table_header(table, &["File", "Line", "Text"]).body(|body| {
                     if hits.is_empty() {
-                        body.rows(row_height, 1, |mut row| {
+                        table_rows(body, row_height, 1, |row| {
                             row.col(|_| {});
                             row.col(|_| {});
                             row.col(|ui| placeholder(ui, "Nothing found."));
                         });
                         return;
                     }
-                    body.rows(row_height, hits.len(), |mut row| {
+                    table_rows(body, row_height, hits.len(), |row| {
                         let index = row.index();
                         let hit = &hits[index];
                         row.set_selected(self.selection.contains(index as u64));

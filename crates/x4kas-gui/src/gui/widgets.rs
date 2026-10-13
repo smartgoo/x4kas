@@ -5,7 +5,7 @@ use std::sync::Arc;
 use eframe::egui::{
     self, Button, FontId, Margin, RichText, Stroke, TextEdit, Ui, WidgetText, pos2, text::CCursor,
 };
-use egui_extras::{Column, Table, TableBuilder};
+use egui_extras::{Column, Table, TableBody, TableBuilder, TableRow};
 
 pub use super::analytics::{TABLE_HEIGHT, wide_table_with_lead};
 use super::theme;
@@ -1376,10 +1376,6 @@ fn arc(path: &mut Vec<egui::Pos2>, center: egui::Pos2, radius: f32, from: f32, t
 /// [`table_row_height`] tall.
 pub fn page_table(ui: &mut Ui, max_height: f32) -> TableBuilder<'_> {
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-    // A selectable label is an interactive widget over the row: while the pointer is on
-    // its text the row wouldn't count as hovered and would lose its highlight. Ids and
-    // addresses have their copy icons, so the cells' text needn't be selectable.
-    ui.style_mut().interaction.selectable_labels = false;
     let max_height = whole_rows(ui, max_height, table_row_height(ui));
     TableBuilder::new(ui)
         .striped(true)
@@ -1387,6 +1383,38 @@ pub fn page_table(ui: &mut Ui, max_height: f32) -> TableBuilder<'_> {
         .sense(egui::Sense::click())
         .max_scroll_height(max_height)
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+}
+
+/// The rows of a table body, each `row_height` tall: `body.rows` with the hovered row
+/// found by where the pointer is. egui_extras highlights a row only while the row
+/// itself is the hovered widget, which it isn't while the pointer is on a cell's
+/// selectable text (the label is an interactive widget over the row), so the row would
+/// lose its highlight there. As egui_extras does, the row under the pointer is noted
+/// after it is drawn and highlighted from the next frame on.
+pub fn table_rows(
+    mut body: TableBody<'_>,
+    row_height: f32,
+    rows: usize,
+    mut add_row: impl FnMut(&mut TableRow<'_, '_>),
+) {
+    let ui = body.ui_mut();
+    let id = ui.id().with("x4kas_hovered_row");
+    let ctx = ui.ctx().clone();
+    let layer = ui.layer_id();
+    let clip = ui.clip_rect();
+    let x_range = ui.max_rect().x_range();
+    let hovered = ctx.data_mut(|d| d.remove_temp::<usize>(id));
+    body.rows(row_height, rows, |mut row| {
+        let index = row.index();
+        if hovered == Some(index) {
+            row.set_hovered(true);
+        }
+        add_row(&mut row);
+        let rect = egui::Rect::from_x_y_ranges(x_range, row.response().rect.y_range());
+        if ctx.rect_contains_pointer(layer, clip.intersect(rect)) {
+            ctx.data_mut(|d| d.insert_temp(id, index));
+        }
+    });
 }
 
 /// `height` rounded down to a whole number of `row_height`-tall rows (at least one), so

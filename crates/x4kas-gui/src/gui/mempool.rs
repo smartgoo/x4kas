@@ -8,7 +8,7 @@ use egui_extras::Column;
 use super::theme;
 use super::widgets::{
     CARD_GAP, card, kv, kv_grid, page_table, placeholder, request_pane, table_header,
-    table_row_height, transaction_id, yes_no,
+    table_row_height, table_rows, transaction_id, yes_no,
 };
 use x4kas_core::app::App;
 use x4kas_core::explorer::ExplorerPage;
@@ -58,7 +58,7 @@ fn transactions(ui: &mut Ui, app: &App) {
                 Some(ExplorerPage::Transaction { txid, .. }) => Some(txid),
                 _ => None,
             };
-            body.rows(row_height, mempool.entries.len(), |mut row| {
+            table_rows(body, row_height, mempool.entries.len(), |row| {
                 let i = row.index();
                 let entry = &mempool.entries[i];
                 row.set_selected(open_tx == Some(&entry.transaction_id));

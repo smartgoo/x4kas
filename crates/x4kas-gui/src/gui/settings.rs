@@ -16,7 +16,7 @@ use super::theme;
 use super::widgets::{
     CARD_GAP, address_bare, card, card_with_header, copy_value, danger_button, edit_label_cell,
     kv_grid, kv_with, label_cell, modal_window, or_dash, placeholder, primary_button,
-    request_label, section_title, whole_rows,
+    request_label, section_title, table_rows, whole_rows,
 };
 use x4kas_core::app::{App, ChainPhase};
 use x4kas_core::config::{
@@ -564,7 +564,7 @@ fn labels_table(ui: &mut Ui, rows: &[LabelRow], confirm_delete: &mut Option<(Str
                 h.col(|_| {});
             })
             .body(|body| {
-                body.rows(row_height, rows.len(), |mut row| {
+                table_rows(body, row_height, rows.len(), |row| {
                     let r = &rows[row.index()];
                     row.col(|ui| label_cell(ui, &r.address));
                     row.col(|ui| address_bare(ui, &r.address));

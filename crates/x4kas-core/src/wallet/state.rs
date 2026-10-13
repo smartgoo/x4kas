@@ -434,7 +434,7 @@ impl SendPreview {
     }
 }
 
-/// The send in progress or last finished, per open wallet.
+/// The send in progress or last finished, per account of an open wallet.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum SendStatus {
     #[default]
@@ -553,7 +553,9 @@ pub struct WalletsState {
     /// none in particular).
     pub busy: BTreeMap<String, String>,
     /// The send per wallet.
-    pub send: BTreeMap<String, SendStatus>,
+    /// The send in progress or last finished, by (wallet file, account id): one
+    /// account's never shows on another.
+    pub send: BTreeMap<(String, String), SendStatus>,
     /// History pages by (wallet, account).
     pub history: BTreeMap<(String, String), HistoryPage>,
     /// A mnemonic generated for the create wizard: shown once, then cleared.
@@ -741,7 +743,7 @@ impl WalletsState {
     pub fn forget(&mut self, file: &str) {
         self.open.remove(file);
         self.busy.remove(file);
-        self.send.remove(file);
+        self.send.retain(|(f, _), _| f != file);
         self.history.retain(|(f, _), _| f != file);
         if self.selected.as_deref() == Some(file) {
             self.selected = self.open.keys().next().cloned();

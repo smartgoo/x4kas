@@ -15,7 +15,7 @@ use tokio::sync::RwLock;
 
 use x4kas_core::app::App;
 use x4kas_core::controller::RemoteTarget;
-use x4kas_core::format::{format_sompi_exact, format_usd_exact, sompi_to_usd};
+use x4kas_core::format::{format_kas_exact, format_usd_exact, kas_unit, sompi_to_usd};
 use x4kas_core::wallet::{
     AccountView, AmountUnit, Chain, CoinControl, CreateWallet, GAP_LIMIT, KeyView, LabelKind,
     OpenWalletView, Outpoint, PaymentUri, PskbDone, PskbSummary, QrMatrix, Secret, SendDraft,
@@ -482,9 +482,25 @@ struct Session {
     network: String,
 }
 
+/// An amount as the wallet shows it: exact decimals, thousands separators, no unit.
 fn kas(sompi: u64) -> String {
-    format_sompi_exact(sompi as i64)
+    format_kas_exact(sompi)
 }
+
+/// The coin's unit on the session's network, set once the network is known: `KAS`, or
+/// `TKAS` on a testnet. Captured as `{U}` by the messages below.
+static UNIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// The unit in a format string: `{U}`.
+struct Unit;
+
+impl std::fmt::Display for Unit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(UNIT.get().copied().unwrap_or("{U}"))
+    }
+}
+
+const U: Unit = Unit;
 
 /// Where `--password-file` and `--passphrase-file` point.
 #[derive(Debug, Default)]
@@ -694,6 +710,7 @@ fn parse_outpoints(list: &[String]) -> Result<Vec<Outpoint>> {
 
 impl Session {
     fn new(url: Option<&str>, network: &str) -> Self {
+        let _ = UNIT.set(kas_unit(network));
         let app = Arc::new(RwLock::new(App::default()));
         let reg = WalletRegistry::new(app.clone(), network.to_string());
         Session {
@@ -1070,7 +1087,7 @@ async fn run_in(s: &Session, cmd: WalletCommand) -> Result<()> {
                 for a in &view.accounts {
                     let b = a.balance.unwrap_or_default();
                     println!(
-                        "{} | {} KAS{} | pending {} | outgoing {} | {}",
+                        "{} | {} {U}{} | pending {} | outgoing {} | {}",
                         a.display_name(),
                         kas(b.mature),
                         fiat(b.mature),
@@ -1081,7 +1098,7 @@ async fn run_in(s: &Session, cmd: WalletCommand) -> Result<()> {
                 }
                 let t = view.total();
                 println!(
-                    "total | {} KAS{} | pending {}",
+                    "total | {} {U}{} | pending {}",
                     kas(t.mature),
                     fiat(t.mature),
                     kas(t.pending)
@@ -1158,7 +1175,7 @@ async fn run_in(s: &Session, cmd: WalletCommand) -> Result<()> {
                         .map(x4kas_core::format::format_utc)
                         .unwrap_or_else(|| format!("DAA {}", r.block_daa_score));
                     println!(
-                        "{time} | {} | {} KAS | {}{}",
+                        "{time} | {} | {} {U} | {}{}",
                         r.kind.label(),
                         kas(r.value),
                         r.txid,
@@ -1340,7 +1357,7 @@ async fn address(s: &Session, cmd: AddressCommand) -> Result<()> {
             } else {
                 for r in rows {
                     println!(
-                        "{} | {} | {} | {} KAS | {} UTXOs",
+                        "{} | {} | {} | {} {U} | {} UTXOs",
                         r.chain.label(),
                         r.path,
                         r.address,
@@ -1376,7 +1393,7 @@ async fn address(s: &Session, cmd: AddressCommand) -> Result<()> {
             let acc = s.account(&file, Some(&acc.id)).await?;
             let b = acc.balance.unwrap_or_default();
             eprintln!(
-                "{} receive and {} change addresses, {} KAS",
+                "{} receive and {} change addresses, {} {U}",
                 acc.addresses
                     .iter()
                     .filter(|r| r.chain == Chain::Receive)
@@ -1430,7 +1447,7 @@ async fn utxo(s: &Session, cmd: UtxoCommand) -> Result<()> {
             } else {
                 for u in &rows {
                     println!(
-                        "{} | {} KAS{} | {}{} | {} confirmations | {} | {}{}",
+                        "{} | {} {U}{} | {}{} | {} confirmations | {} | {}{}",
                         u.outpoint,
                         kas(u.amount),
                         price
@@ -1524,7 +1541,7 @@ fn amount_arg(text: &str, price: Option<f64>) -> Result<u64> {
         Some(p) => {
             let sompi = parse_send_amount(text, AmountUnit::Usd(Some(p)))?;
             eprintln!(
-                "{} USD is {} KAS at {} per KAS",
+                "{} USD is {} {U} at {} per {U}",
                 text.trim().trim_start_matches('$'),
                 kas(sompi),
                 format_usd_exact(p)
@@ -1556,14 +1573,14 @@ async fn draft(s: &Session, acc: &AccountView, args: &SendArgs) -> Result<SendDr
         // A link's amount is in KAS: a typed one is checked against it in KAS, and
         // `--usd` (or `max`) can't stand in for it.
         (Some(_), Some(_)) if args.usd => {
-            bail!("the payment link names its amount in KAS: leave out --usd and the amount")
+            bail!("the payment link names its amount in {U}: leave out --usd and the amount")
         }
         (Some(a), Some(l)) if a.eq_ignore_ascii_case("max") => {
-            bail!("the payment link asks for {} KAS, not everything", kas(l))
+            bail!("the payment link asks for {} {U}, not everything", kas(l))
         }
         (Some(a), Some(l)) if parse_amount(a)? != l => {
             bail!(
-                "the amount differs from the payment link's ({} KAS)",
+                "the amount differs from the payment link's ({} {U})",
                 kas(l)
             )
         }
@@ -1657,7 +1674,7 @@ async fn execute(
         );
     }
     eprintln!(
-        "submitted {} transaction{}, fees {} KAS",
+        "submitted {} transaction{}, fees {} {U}",
         sent.txids.len(),
         if sent.txids.len() == 1 { "" } else { "s" },
         kas(sent.fees)
@@ -1672,7 +1689,7 @@ fn print_preview(file: &str, acc: &AccountView, draft: &SendDraft, preview: &Sen
     let max = matches!(draft.target, SendTarget::Max(_));
     for (a, v) in &preview.payments {
         eprintln!(
-            "to        {a} | {} KAS{}",
+            "to        {a} | {} {U}{}",
             kas(*v),
             if max { " (max)" } else { "" }
         );
@@ -1681,7 +1698,7 @@ fn print_preview(file: &str, acc: &AccountView, draft: &SendDraft, preview: &Sen
     if matches!(draft.target, SendTarget::Consolidate) {
         eprintln!("to        the account's change address (consolidate)");
     }
-    eprintln!("fees      {} KAS", kas(preview.fees));
+    eprintln!("fees      {} {U}", kas(preview.fees));
     eprintln!(
         "inputs    {} UTXOs in {} transaction{}",
         preview.utxos,
@@ -1833,7 +1850,7 @@ fn read_bundle(path: &std::path::Path) -> Result<String> {
 fn print_bundle_summary(s: &PskbSummary) {
     let n = s.transactions.len();
     eprintln!(
-        "bundle    {n} transaction{} | {} inputs ({} signed) | {} KAS in",
+        "bundle    {n} transaction{} | {} inputs ({} signed) | {} {U} in",
         if n == 1 { "" } else { "s" },
         s.inputs,
         s.signed_inputs,
@@ -1842,7 +1859,7 @@ fn print_bundle_summary(s: &PskbSummary) {
     for (i, t) in s.transactions.iter().enumerate() {
         if n > 1 {
             eprintln!(
-                "tx {}/{n}    {} KAS in | fee {} KAS",
+                "tx {}/{n}    {} {U} in | fee {} {U}",
                 i + 1,
                 kas(t.input_total),
                 kas(t.fee)
@@ -1851,19 +1868,19 @@ fn print_bundle_summary(s: &PskbSummary) {
         for o in &t.outputs {
             if o.own {
                 eprintln!(
-                    "change    {} | {} KAS (this account)",
+                    "change    {} | {} {U} (this account)",
                     o.shown(),
                     kas(o.amount)
                 );
             } else {
-                eprintln!("PAYS      {} | {} KAS", o.shown(), kas(o.amount));
+                eprintln!("PAYS      {} | {} {U}", o.shown(), kas(o.amount));
                 if let Some(address) = &o.address {
                     eprintln!("check     {}", address_groups(address, 4).join(" "));
                 }
             }
         }
     }
-    eprintln!("fees      {} KAS", kas(s.fees));
+    eprintln!("fees      {} {U}", kas(s.fees));
     if s.foreign_inputs > 0 {
         eprintln!(
             "warning   {} inputs aren't this account's",
@@ -1996,7 +2013,7 @@ async fn speed_up(
         .await?;
     // The payments as the wallet recorded them: what the replacement keeps and signs.
     for (a, v) in &quote.payments {
-        eprintln!("to        {a} | {} KAS", kas(*v));
+        eprintln!("to        {a} | {} {U}", kas(*v));
         eprintln!("check     {}", address_groups(a, 4).join(" "));
     }
     if quote.payments.is_empty() {
@@ -2004,7 +2021,7 @@ async fn speed_up(
     }
     eprintln!("fee rate  {rate:.2} sompi/gram");
     eprintln!(
-        "fees      {} KAS now, {} KAS after",
+        "fees      {} {U} now, {} {U} after",
         kas(quote.old_fees),
         kas(quote.new_fees)
     );

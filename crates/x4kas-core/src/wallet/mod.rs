@@ -27,8 +27,8 @@ pub use receive::{GAP_LIMIT, PaymentUri, QrMatrix, address_groups};
 pub use service::{
     CoinControl, CreateWallet, DISCOVER_ACCOUNTS, DISCOVER_ADDRESSES, Discovery, FoundAccounts,
     MAX_FEE_RATE, MIN_PASSWORD_CHARS, SendDraft, SendResult, SendTarget, WalletRegistry,
-    check_positions, file_name_for, generate_mnemonic, init_storage, password_problem, storage_dir,
-    validate_mnemonic,
+    check_positions, file_name_for, friendly_error, generate_mnemonic, init_storage,
+    password_problem, storage_dir, validate_mnemonic,
 };
 pub use settings::{AUTO_LOCK_CHOICES, AutoLock, LockReason, WalletSettings, clocks};
 pub use state::*;

@@ -14,12 +14,15 @@ Notable changes to x4kas. The format follows [Keep a Changelog](https://keepacha
 - A Health page with live logs, log file search and resource charts, opened from the top bar.
 - HD wallets in the GUI and the CLI, with coin control, backups, auto-lock, labels, offline signing, fee bumping and message signing.
 - Connection settings remembered per network, so switching networks restores each one's node.
+- A wallet-wide view of every account's holdings and activity, transfers between accounts from a picker, and amounts in the network's unit with thousands separators.
 
 ### Fixed
 
 - Watchlist activity and query alerts, with their read marks, are kept across restarts and connection switches.
 - The Kaspa client's warnings and errors no longer print into the CLI's stdout output.
 - Quitting on macOS with Cmd+Q, the app menu or the Dock now shuts down cleanly.
+- A wallet's send previews no longer stall after a send or an account switch, and one account's send status no longer shows on another.
+- A crash in the index writer stops the chain pipeline with an error instead of a silent "synced".
 
 ## [0.1.0]
 

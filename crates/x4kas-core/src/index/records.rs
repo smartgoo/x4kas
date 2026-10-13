@@ -421,9 +421,9 @@ impl AddrStats {
             self.first_seen_ms = other.first_seen_ms;
         }
         self.last_seen_ms = self.last_seen_ms.max(other.last_seen_ms);
-        self.tx_count += other.tx_count;
-        self.received += other.received;
-        self.sent += other.sent;
+        self.tx_count = self.tx_count.saturating_add(other.tx_count);
+        self.received = self.received.saturating_add(other.received);
+        self.sent = self.sent.saturating_add(other.sent);
     }
 
     /// Record one transaction. `undo` reverses a previous `apply` for a reorg: counts and
@@ -439,9 +439,11 @@ impl AddrStats {
             self.first_seen_ms = time_ms;
         }
         self.last_seen_ms = self.last_seen_ms.max(time_ms);
-        self.tx_count += 1;
-        self.received += received;
-        self.sent += sent;
+        // Saturating: a testnet faucet address can receive more sompi than a u64 holds
+        // over the index's life, and a sum pinned at the top beats a dead writer.
+        self.tx_count = self.tx_count.saturating_add(1);
+        self.received = self.received.saturating_add(received);
+        self.sent = self.sent.saturating_add(sent);
     }
 }
 
@@ -458,9 +460,9 @@ pub struct PeerStats {
 
 impl PeerStats {
     pub fn merge(&mut self, other: &PeerStats) {
-        self.in_amount += other.in_amount;
-        self.out_amount += other.out_amount;
-        self.tx_count += other.tx_count;
+        self.in_amount = self.in_amount.saturating_add(other.in_amount);
+        self.out_amount = self.out_amount.saturating_add(other.out_amount);
+        self.tx_count = self.tx_count.saturating_add(other.tx_count);
     }
 
     /// The stats a summed delta amounts to (a reorg undone before its transaction was
@@ -487,16 +489,20 @@ pub struct PeerDelta {
 
 impl PeerDelta {
     pub fn merge(&mut self, other: &PeerDelta) {
-        self.in_amount += other.in_amount;
-        self.out_amount += other.out_amount;
-        self.tx_count += other.tx_count;
+        self.in_amount = self.in_amount.saturating_add(other.in_amount);
+        self.out_amount = self.out_amount.saturating_add(other.out_amount);
+        self.tx_count = self.tx_count.saturating_add(other.tx_count);
     }
 
     pub fn apply(&mut self, in_amount: u64, out_amount: u64, undo: bool) {
-        let sign = if undo { -1 } else { 1 };
-        self.in_amount += sign * in_amount as i64;
-        self.out_amount += sign * out_amount as i64;
-        self.tx_count += sign;
+        let sign: i64 = if undo { -1 } else { 1 };
+        let (i, o) = (
+            i64::try_from(in_amount).unwrap_or(i64::MAX),
+            i64::try_from(out_amount).unwrap_or(i64::MAX),
+        );
+        self.in_amount = self.in_amount.saturating_add(sign.saturating_mul(i));
+        self.out_amount = self.out_amount.saturating_add(sign.saturating_mul(o));
+        self.tx_count = self.tx_count.saturating_add(sign);
     }
 
     pub fn is_zero(&self) -> bool {

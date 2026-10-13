@@ -72,6 +72,9 @@ impl Toasts {
             .notices
             .iter()
             .filter(|n| n.seq > self.seen_wallet)
+            // A request's failure answers the dialog that made it, which shows it in
+            // place: no second copy here.
+            .filter(|n| !(n.level == NoticeLevel::Failed && n.request.is_some()))
         {
             self.items.push((Toast::Wallet(notice.clone()), now));
         }
@@ -132,9 +135,20 @@ impl Toasts {
                                     ui.horizontal(|ui| {
                                         let (icon, color) = notice_style(notice.level);
                                         ui.label(RichText::new(icon).color(color));
-                                        ui.label(
-                                            RichText::new(&notice.text).color(theme::TEXT_BRIGHT),
-                                        );
+                                        // Cut to what is left beside the × button, the
+                                        // whole on hover.
+                                        let width = ui.available_width() - 30.0;
+                                        ui.scope(|ui| {
+                                            ui.set_max_width(width);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&notice.text)
+                                                        .color(theme::TEXT_BRIGHT),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&notice.text);
+                                        });
                                         dismiss_button(ui, i, &mut dismissed);
                                     });
                                     if let Some(txid) = &notice.txid {

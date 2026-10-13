@@ -607,7 +607,17 @@ async fn check_address_indexes(wallet: &Arc<Wallet>) -> Result<()> {
 }
 
 fn err(e: impl std::fmt::Display) -> anyhow::Error {
-    anyhow!("{e}")
+    anyhow!("{}", friendly_error(&e.to_string()))
+}
+
+/// An SDK error in the user's words where its own are technical: a wrong password
+/// comes back as "Unable to decrypt".
+pub fn friendly_error(text: &str) -> String {
+    if text.contains("Unable to decrypt") {
+        "wrong password".to_string()
+    } else {
+        text.to_string()
+    }
 }
 
 impl WalletRegistry {
@@ -2202,9 +2212,10 @@ impl WalletRegistry {
         };
         let this = self.clone();
         let file_name = file.to_string();
+        let account_id = draft.account.clone();
         let transactions = run.transactions;
         let sent = Self::submit_holding(sending, "send", async move {
-            this.submit(&file_name, &api, transactions, total, result)
+            this.submit(&file_name, &account_id, &api, transactions, total, result)
                 .await
         })
         .await;
@@ -2309,6 +2320,7 @@ impl WalletRegistry {
     async fn submit(
         &self,
         file: &str,
+        account: &str,
         api: &Arc<DynRpcApi>,
         transactions: Vec<PendingTransaction>,
         total: usize,
@@ -2335,7 +2347,7 @@ impl WalletRegistry {
             }
             let mut app = self.app.write().await;
             app.wallets.send.insert(
-                file.to_string(),
+                (file.to_string(), account.to_string()),
                 SendStatus::Sending {
                     submitted: result.txids.len(),
                 },
@@ -2412,11 +2424,13 @@ impl WalletRegistry {
         let meta = WalletMeta::load(&WalletMeta::path(&self.folder, file)).unwrap_or_default();
         let daa = handle.wallet.current_daa_score();
         let prefix = Prefix::from(handle.network);
+        let (own, siblings) = self.address_owners(file, account).await;
         let rows = range
             .transactions
             .iter()
             .map(|r| {
                 let mut row = history_row(r, daa, prefix);
+                mark_transfer(&mut row, &own, &siblings);
                 row.label = meta
                     .labels
                     .get(LabelKind::Transaction, &row.txid)
@@ -2425,6 +2439,36 @@ impl WalletRegistry {
             })
             .collect();
         Ok((rows, range.total))
+    }
+
+    /// An account's own addresses, and those of the wallet's other accounts each with
+    /// its account's name, from the views on show: tells a payment to a sibling
+    /// account from one leaving the wallet.
+    async fn address_owners(
+        &self,
+        file: &str,
+        account: &str,
+    ) -> (HashSet<String>, HashMap<String, String>) {
+        let app = self.app.read().await;
+        let Some(w) = app.wallets.open.get(file) else {
+            return (HashSet::new(), HashMap::new());
+        };
+        let own = w
+            .account(account)
+            .map(|a| a.addresses.iter().map(|x| x.address.clone()).collect())
+            .unwrap_or_default();
+        let siblings = w
+            .accounts
+            .iter()
+            .filter(|a| a.id != account)
+            .flat_map(|a| {
+                let name = a.display_name();
+                a.addresses
+                    .iter()
+                    .map(move |x| (x.address.clone(), name.clone()))
+            })
+            .collect();
+        (own, siblings)
     }
 
     /// What an account's history says, reading only the records new since last time.
@@ -2938,19 +2982,56 @@ impl WalletRegistry {
     }
 
     async fn notice(&self, file: &str, record: &TransactionRecord) {
-        let kind = history_kind(record);
-        let amount = crate::format::format_sompi_exact(record.value() as i64);
-        let text = match kind {
-            k if k.is_incoming() => format!("Received {amount} KAS"),
-            HistoryKind::Outgoing | HistoryKind::TransferOut => format!("Sent {amount} KAS"),
-            HistoryKind::Reorg => format!("Reorg: {amount} KAS returned"),
-            _ => return,
-        };
         let account = match &record.binding() {
             Binding::Account(id) => Some(id.to_string()),
             _ => None,
         };
+        // An outgoing record paying a sibling account reads as the transfer it is, and
+        // the transfer's arrival on that account isn't announced a second time.
+        let (unit, mut row, paid_account) = {
+            let (own, siblings) = match &account {
+                Some(id) => self.address_owners(file, id).await,
+                None => (HashSet::new(), HashMap::new()),
+            };
+            let app = self.app.read().await;
+            let network = app
+                .wallets
+                .open
+                .get(file)
+                .map(|w| w.network.clone())
+                .unwrap_or_default();
+            let prefix = self
+                .handle(file)
+                .map(|h| Prefix::from(h.network))
+                .unwrap_or(Prefix::Mainnet);
+            let mut row = history_row(record, None, prefix);
+            let paid = mark_transfer(&mut row, &own, &siblings);
+            (crate::format::kas_unit(&network), row, paid)
+        };
+        let kind = row.kind;
+        let amount = crate::format::format_kas_exact(record.value());
+        let text = match kind {
+            HistoryKind::TransferOut => format!(
+                "Sent {amount} {unit} to {}",
+                paid_account.unwrap_or_else(|| "another account".into())
+            ),
+            k if k.is_incoming() => format!("Received {amount} {unit}"),
+            HistoryKind::Outgoing => format!("Sent {amount} {unit}"),
+            HistoryKind::Reorg => format!("Reorg: {amount} {unit} returned"),
+            _ => return,
+        };
+        row.addresses.clear();
         let mut app = self.app.write().await;
+        let txid = record.id().to_string();
+        if kind == HistoryKind::TransferIn
+            && app
+                .wallets
+                .notices
+                .iter()
+                .any(|n| n.txid.as_deref() == Some(txid.as_str()))
+        {
+            return;
+        }
         let account_name = account.as_ref().and_then(|id| {
             app.wallets
                 .open
@@ -2975,7 +3056,7 @@ impl WalletRegistry {
             wallet: file.to_string(),
             account,
             text,
-            txid: Some(record.id().to_string()),
+            txid: Some(txid),
             request: None,
         });
         app.mark_dirty();
@@ -3207,6 +3288,29 @@ fn history_kind(r: &TransactionRecord) -> HistoryKind {
         TransactionKind::TransferIncoming => HistoryKind::TransferIn,
         TransactionKind::TransferOutgoing => HistoryKind::TransferOut,
     }
+}
+
+/// An outgoing record whose every payment (its outputs but this account's own change)
+/// goes to another account of the wallet is a transfer, as the SDK marks the receiving
+/// side (`TransferIncoming`) but not the sending one. Returns the account paid, if so.
+fn mark_transfer(
+    row: &mut HistoryRow,
+    own: &HashSet<String>,
+    siblings: &HashMap<String, String>,
+) -> Option<String> {
+    if row.kind != HistoryKind::Outgoing {
+        return None;
+    }
+    let paid: Vec<&String> = row
+        .addresses
+        .iter()
+        .filter(|a| !own.contains(a.as_str()))
+        .collect();
+    if paid.is_empty() || !paid.iter().all(|a| siblings.contains_key(a.as_str())) {
+        return None;
+    }
+    row.kind = HistoryKind::TransferOut;
+    siblings.get(paid[0].as_str()).cloned()
 }
 
 /// A history record as a row: `daa` (the node's current DAA score, if known) decides

@@ -16,7 +16,7 @@ use super::theme;
 use super::widgets::{
     CARD_GAP, address_bare, card, card_with_header, copy_value, danger_button, edit_label_cell,
     kv_grid, kv_with, label_cell, modal_window, or_dash, placeholder, primary_button,
-    request_label, section_title,
+    request_label, section_title, whole_rows,
 };
 use x4kas_core::app::{App, ChainPhase};
 use x4kas_core::config::{
@@ -402,7 +402,10 @@ impl SettingsPage {
         ui.horizontal(|ui| {
             ui.add(
                 TextEdit::singleline(&mut self.new_address)
-                    .hint_text("kaspa:… address")
+                    .hint_text(format!(
+                        "{}… address",
+                        x4kas_core::format::address_prefix(&app.network_name())
+                    ))
                     .desired_width(ui.available_width() - 330.0),
             );
             let name = ui.add(
@@ -455,12 +458,26 @@ impl SettingsPage {
         ui.add_space(4.0);
 
         let filter = self.filter.trim().to_lowercase();
+        // The public lists name mainnet addresses: on another network only the labels
+        // of its own addresses apply.
+        let network = app.network_name();
+        let prefix = x4kas_core::format::address_prefix(&network);
+        let (mut other_networks, mut shown) = (0usize, 0usize);
         let rows: Vec<LabelRow> = app
             .labels
             .all()
             .into_iter()
             // Open wallets' addresses are labelled in the Wallet tab.
             .filter(|(_, label)| label.source != LabelSource::Wallet)
+            .filter(|(address, _)| {
+                let ours = address.starts_with(prefix);
+                if ours {
+                    shown += 1;
+                } else {
+                    other_networks += 1;
+                }
+                ours
+            })
             .map(|(address, label)| LabelRow {
                 address: address.to_string(),
                 name: label.name.clone(),
@@ -474,6 +491,16 @@ impl SettingsPage {
                     || r.source.to_lowercase().contains(&filter)
             })
             .collect();
+        if other_networks > 0 {
+            ui.label(
+                RichText::new(format!(
+                    "{} labels of other networks' addresses aren't listed on {network}.",
+                    format_number(other_networks as u64)
+                ))
+                .weak(),
+            );
+        }
+        let _ = shown;
         if rows.is_empty() {
             placeholder(
                 ui,
@@ -521,9 +548,10 @@ fn labels_table(ui: &mut Ui, rows: &[LabelRow], confirm_delete: &mut Option<(Str
         // Room for the clickable cells, as in `wide_table`.
         let row_height =
             ui.spacing().interact_size.y + 2.0 * ui.visuals().widgets.hovered.expansion;
+        let height = whole_rows(ui, TABLE_HEIGHT, row_height);
         TableBuilder::new(ui)
             .striped(true)
-            .max_scroll_height(TABLE_HEIGHT)
+            .max_scroll_height(height)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(Column::auto().at_least(120.0).clip(true))
             .column(Column::remainder().at_least(200.0).clip(true))

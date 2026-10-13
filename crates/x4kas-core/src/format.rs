@@ -358,6 +358,46 @@ pub fn format_sompi_exact(sompi: i64) -> String {
     }
 }
 
+/// Sompi as an exact KAS decimal with thousands separators in the integer part and no
+/// trailing zeros: `123456789000000` → `1,234,567.89`. What wallet amounts show.
+pub fn format_kas_exact(sompi: u64) -> String {
+    let (int, frac) = (sompi / 100_000_000, sompi % 100_000_000);
+    let int = format_number(int);
+    if frac == 0 {
+        int
+    } else {
+        let frac = format!("{frac:08}");
+        format!("{int}.{}", frac.trim_end_matches('0'))
+    }
+}
+
+/// The coin's unit on a network: `KAS` on mainnet, `TKAS` on the testnets, `SKAS` on
+/// simnet and `DKAS` on devnet (`network` as the node names it: `mainnet`, `testnet-10`).
+pub fn kas_unit(network: &str) -> &'static str {
+    match network.split('-').next().unwrap_or_default() {
+        "testnet" => "TKAS",
+        "simnet" => "SKAS",
+        "devnet" => "DKAS",
+        _ => "KAS",
+    }
+}
+
+/// The prefix of a network's addresses, with the colon: `kaspa:` on mainnet,
+/// `kaspatest:` on the testnets.
+pub fn address_prefix(network: &str) -> &'static str {
+    match network.split('-').next().unwrap_or_default() {
+        "testnet" => "kaspatest:",
+        "simnet" => "kaspasim:",
+        "devnet" => "kaspadev:",
+        _ => "kaspa:",
+    }
+}
+
+/// Whether the network's coin has a market price (only mainnet KAS trades).
+pub fn is_mainnet(network: &str) -> bool {
+    network.starts_with("mainnet")
+}
+
 /// `s` unchanged if it has at most `max_chars` characters, otherwise its start and end
 /// joined by `...` in `max_chars` characters, e.g. `kaspa:qzv6...3gujgy`.
 pub fn shorten_middle(s: &str, max_chars: usize) -> String {
@@ -499,6 +539,25 @@ pub fn redact_addresses(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_kas_groups_the_integer_part() {
+        assert_eq!(format_kas_exact(123_456_789_000_000), "1,234,567.89");
+        assert_eq!(format_kas_exact(1_000_000_000_000), "10,000");
+        assert_eq!(format_kas_exact(1), "0.00000001");
+        assert_eq!(format_kas_exact(0), "0");
+    }
+
+    #[test]
+    fn units_and_prefixes_follow_the_network() {
+        assert_eq!(kas_unit("mainnet"), "KAS");
+        assert_eq!(kas_unit("testnet-10"), "TKAS");
+        assert_eq!(kas_unit("simnet"), "SKAS");
+        assert_eq!(address_prefix("testnet-11"), "kaspatest:");
+        assert_eq!(address_prefix("mainnet"), "kaspa:");
+        assert!(is_mainnet("mainnet"));
+        assert!(!is_mainnet("testnet-10"));
+    }
 
     #[test]
     fn clean_text_defuses_escapes_and_invisible_characters() {

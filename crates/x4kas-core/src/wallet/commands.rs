@@ -9,7 +9,7 @@ use tokio::sync::RwLock;
 
 use super::meta::LabelKind;
 use super::pskb::PskbSummary;
-use super::service::{CreateWallet, SendDraft, SendResult, WalletRegistry};
+use super::service::{CreateWallet, SendDraft, SendResult, WalletRegistry, friendly_error};
 use super::state::*;
 use super::{Secret, generate_mnemonic};
 use crate::app::App;
@@ -317,8 +317,10 @@ pub struct PanicCleanup {
 enum Awaited {
     /// Nothing but the busy mark and the error line.
     Nothing,
-    Send,
-    Estimate,
+    /// A send (of this account) that was `Sending`.
+    Send(String),
+    /// An estimate (for this account) that was `Estimating`.
+    Estimate(String),
     SpeedUp,
     Discovery(u64),
     Reveal(u64),
@@ -333,8 +335,8 @@ impl WalletCommand {
     pub fn panic_cleanup(&self) -> PanicCleanup {
         let answer = match self {
             WalletCommand::Tagged { command, .. } => return command.panic_cleanup(),
-            WalletCommand::Send { .. } => Awaited::Send,
-            WalletCommand::Estimate { .. } => Awaited::Estimate,
+            WalletCommand::Send { draft, .. } => Awaited::Send(draft.account.clone()),
+            WalletCommand::Estimate { draft, .. } => Awaited::Estimate(draft.account.clone()),
             WalletCommand::SpeedUp { .. } => Awaited::SpeedUp,
             WalletCommand::Discover { request, .. } => Awaited::Discovery(*request),
             WalletCommand::RevealSecret { request, .. } => Awaited::Reveal(*request),
@@ -377,16 +379,20 @@ impl PanicCleanup {
         w.busy.remove(key);
         match &self.answer {
             Awaited::Nothing => {}
-            Awaited::Send => {
-                if let Some(status @ SendStatus::Sending { .. }) = w.send.get_mut(key) {
+            Awaited::Send(account) => {
+                if let Some(status @ SendStatus::Sending { .. }) =
+                    w.send.get_mut(&(key.to_string(), account.clone()))
+                {
                     *status = SendStatus::Failed(
                         "the request failed unexpectedly: check the history before sending again"
                             .into(),
                     );
                 }
             }
-            Awaited::Estimate => {
-                if let Some(status @ SendStatus::Estimating) = w.send.get_mut(key) {
+            Awaited::Estimate(account) => {
+                if let Some(status @ SendStatus::Estimating) =
+                    w.send.get_mut(&(key.to_string(), account.clone()))
+                {
                     *status = SendStatus::EstimateFailed(FAILED.into());
                 }
             }
@@ -529,8 +535,11 @@ impl Report<'_> {
         // the debug line keeps it.
         tracing::warn!("wallet: {what}: {}", redact_addresses(&format!("{e:#}")));
         tracing::debug!("wallet: {what}: {e:#}");
-        self.push(NoticeLevel::Failed, format!("{what}: {e:#}"))
-            .await;
+        self.push(
+            NoticeLevel::Failed,
+            format!("{what}: {}", friendly_error(&format!("{e:#}"))),
+        )
+        .await;
     }
 
     async fn done(&self, notice: impl Into<String>) {
@@ -546,7 +555,7 @@ async fn pskb_outcome(app: &Arc<RwLock<App>>, request: u64, result: anyhow::Resu
     let mut a = app.write().await;
     a.wallets.pskb = Some(PskbOutcome {
         request,
-        result: result.map_err(|e| format!("{e:#}")),
+        result: result.map_err(|e| friendly_error(&format!("{e:#}"))),
     });
     a.mark_dirty();
 }
@@ -814,14 +823,16 @@ pub async fn run(
             generation,
         } => {
             if !estimates.begin_estimate(&file, generation) {
+                tracing::debug!(file, generation, "estimate dropped: stale or a send runs");
                 return;
             }
+            let key = (file.clone(), draft.account.clone());
             {
                 let mut a = app.write().await;
-                if matches!(a.wallets.send.get(&file), Some(SendStatus::Sending { .. })) {
+                if matches!(a.wallets.send.get(&key), Some(SendStatus::Sending { .. })) {
                     return;
                 }
-                a.wallets.send.insert(file.clone(), SendStatus::Estimating);
+                a.wallets.send.insert(key.clone(), SendStatus::Estimating);
                 a.mark_dirty();
             }
             let result = reg.estimate(&file, &draft).await;
@@ -831,13 +842,13 @@ pub async fn run(
             let mut a = app.write().await;
             let status = match result {
                 Ok(p) => SendStatus::Estimated(Box::new(p)),
-                Err(e) => SendStatus::EstimateFailed(format!("{e:#}")),
+                Err(e) => SendStatus::EstimateFailed(friendly_error(&format!("{e:#}"))),
             };
             if matches!(
-                a.wallets.send.get(&file),
+                a.wallets.send.get(&key),
                 Some(SendStatus::Estimating) | None
             ) {
-                a.wallets.send.insert(file, status);
+                a.wallets.send.insert(key, status);
             }
             a.mark_dirty();
         }
@@ -850,11 +861,12 @@ pub async fn run(
         } => {
             // No estimate may land over the send's progress.
             let running = estimates.begin_send(&file);
+            let key = (file.clone(), draft.account.clone());
             {
                 let mut a = app.write().await;
                 a.wallets
                     .send
-                    .insert(file.clone(), SendStatus::Sending { submitted: 0 });
+                    .insert(key.clone(), SendStatus::Sending { submitted: 0 });
                 a.mark_dirty();
             }
             let result = reg
@@ -885,10 +897,10 @@ pub async fn run(
                         redact_addresses(&format!("{e:#}"))
                     );
                     tracing::debug!(file, "wallet send failed: {e:#}");
-                    SendStatus::Failed(format!("{e:#}"))
+                    SendStatus::Failed(friendly_error(&format!("{e:#}")))
                 }
             };
-            a.wallets.send.insert(file, status);
+            a.wallets.send.insert(key, status);
             a.mark_dirty();
         }
         WalletCommand::History {
@@ -950,7 +962,7 @@ pub async fn run(
             Err(e) => {
                 tracing::warn!("wallet: couldn't show the recovery phrase: {e:#}");
                 let mut a = app.write().await;
-                a.wallets.reveal_error = Some((request, format!("{e:#}")));
+                a.wallets.reveal_error = Some((request, friendly_error(&format!("{e:#}"))));
                 a.mark_dirty();
             }
         },
@@ -1057,7 +1069,7 @@ pub async fn run(
             a.wallets.signed_message = Some(SignedMessage {
                 request,
                 address,
-                result: result.map_err(|e| format!("{e:#}")),
+                result: result.map_err(|e| friendly_error(&format!("{e:#}"))),
             });
             a.mark_dirty();
         }
@@ -1156,7 +1168,7 @@ pub async fn run(
                             );
                             tracing::debug!(file, "wallet speed-up failed: {e:#}");
                         }
-                        s.error = Some(format!("{e:#}"));
+                        s.error = Some(friendly_error(&format!("{e:#}")));
                     }
                 }
             }
@@ -1196,8 +1208,10 @@ mod tests {
         };
         let mut w = WalletsState::default();
         w.busy.insert("w".into(), "Reading…".into());
-        w.send
-            .insert("v".into(), SendStatus::Sending { submitted: 1 });
+        w.send.insert(
+            ("v".into(), "a".into()),
+            SendStatus::Sending { submitted: 1 },
+        );
         cmd.panic_cleanup().apply(&mut w);
         assert!(matches!(
             &w.pskb,
@@ -1209,7 +1223,10 @@ mod tests {
         assert!(w.busy.is_empty());
         assert!(w.notices.iter().any(|n| n.level == NoticeLevel::Failed));
         // Another wallet's send is left alone.
-        assert_eq!(w.send["v"], SendStatus::Sending { submitted: 1 });
+        assert_eq!(
+            w.send[&("v".to_string(), "a".to_string())],
+            SendStatus::Sending { submitted: 1 }
+        );
     }
 
     #[test]

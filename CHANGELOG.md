@@ -14,7 +14,7 @@ Notable changes to x4kas. The format follows [Keep a Changelog](https://keepacha
 - A Health page with live logs, log file search and resource charts, opened from the top bar.
 - HD wallets in the GUI and the CLI, with coin control, backups, auto-lock, labels, offline signing, fee bumping and message signing.
 - Connection settings remembered per network, so switching networks restores each one's node.
-- A wallet-wide view of every account's holdings and activity, transfers between accounts from a picker, and amounts in the network's unit with thousands separators.
+- The Wallet tab shows either the whole wallet (holdings, history, UTXOs and keys across accounts) or one account, picked in the sidebar; transfers between accounts from a picker, and amounts in the network's unit with thousands separators.
 
 ### Fixed
 

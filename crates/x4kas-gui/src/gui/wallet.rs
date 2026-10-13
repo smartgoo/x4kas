@@ -1,12 +1,16 @@
 //! Wallet tab: HD wallets on rusty-kaspa's wallet SDK. A sidebar lists the wallet files
-//! (several may be open at once) with each open wallet's keys and accounts; the account
-//! on show has the views Overview (the balance, the receive address, recent activity),
-//! Send (outputs, fee level, a live preview, a confirmation with the password; coin
-//! control and the payload under Advanced), Receive (the address with its QR code, a
-//! payment request, earlier addresses), History, Addresses (receive and change chains)
-//! and UTXOs (select, freeze, spend), and under Tools ▾ Account details (path, xpub,
-//! rescan), Sign message and Offline signing (PSKB). Keys are backed up (the words shown
-//! again, three asked back) from the sidebar; open wallets lock themselves after a time
+//! (several may be open at once) with each open wallet's keys and accounts. The page
+//! shows one of two scopes (`Scope`): the wallet row picks the wallet as a whole, with
+//! the views Overview (its balance, each account's holdings, the newest activity),
+//! History and UTXOs (every account's, merged) and Keys (backup state, the wallet
+//! file's name, password and labels); an account row picks that account, with the
+//! views Overview (the balance, the receive address, recent activity), Send (outputs,
+//! fee level, a live preview, a confirmation with the password; coin control and the
+//! payload under Advanced), Receive (the address with its QR code, a payment request,
+//! earlier addresses), History, Addresses (receive and change chains) and UTXOs
+//! (select, freeze, spend), and under Tools ▾ Account details (path, xpub, rescan),
+//! Sign message and Offline signing (PSKB). Keys are backed up (the words shown
+//! again, three asked back) from the sidebar or the Keys view; open wallets lock themselves after a time
 //! without input or a sleep (`auto_lock`). A dialog that sends a request stays open
 //! until the request's notice answers it (`DialogWait`), showing a failure in place.
 //! Every request goes to the controller as a `UiCommand::Wallet`; passwords and
@@ -51,8 +55,8 @@ const UNENCRYPTED_NODE: &str = "Connected to a node on another machine without e
 const QR_SIZE: f32 = 208.0;
 /// Rows of the Overview's recent activity.
 const RECENT_ROWS: usize = 5;
-/// Rows of the Wallet view's activity across accounts.
-const WALLET_ACTIVITY_ROWS: usize = 20;
+/// Rows of the wallet Overview's recent activity across accounts.
+const WALLET_ACTIVITY_ROWS: usize = 10;
 /// The balance figure's font size on the Overview.
 const HERO_FONT: f32 = theme::FONT_SIZE * 2.2;
 /// How many characters of a sync error the chip shows (the whole on hover).
@@ -123,8 +127,6 @@ fn kas_u(app: &App, sompi: u64) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum View {
-    /// The whole wallet: every account's holdings and the activity across them.
-    Wallet,
     #[default]
     Overview,
     Send,
@@ -140,8 +142,7 @@ enum View {
 
 impl View {
     /// The tab strip, by how often each is used.
-    const MAIN: [View; 7] = [
-        View::Wallet,
+    const MAIN: [View; 6] = [
         View::Overview,
         View::Send,
         View::Receive,
@@ -153,7 +154,6 @@ impl View {
     const TOOLS: [View; 3] = [View::Details, View::Message, View::Offline];
     fn label(self) -> &'static str {
         match self {
-            View::Wallet => "Wallet",
             View::Overview => "Overview",
             View::Send => "Send",
             View::Receive => "Receive",
@@ -168,6 +168,45 @@ impl View {
     fn is_tool(self) -> bool {
         View::TOOLS.contains(&self)
     }
+}
+
+/// The views of the whole wallet (`Scope::Wallet`): every account together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum WalletView {
+    /// The wallet's balance, each account's holdings and the newest activity.
+    #[default]
+    Overview,
+    /// Every account's history, merged.
+    History,
+    /// Every account's UTXOs.
+    Utxos,
+    /// The keys with their backup state, and the wallet file itself.
+    Keys,
+}
+
+impl WalletView {
+    const ALL: [WalletView; 4] = [
+        WalletView::Overview,
+        WalletView::History,
+        WalletView::Utxos,
+        WalletView::Keys,
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            WalletView::Overview => "Overview",
+            WalletView::History => "History",
+            WalletView::Utxos => "UTXOs",
+            WalletView::Keys => "Keys",
+        }
+    }
+}
+
+/// What the page shows of the selected wallet: the wallet as a whole, or the account
+/// picked in the sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Wallet,
+    Account,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -449,7 +488,17 @@ struct CreateWizard {
 
 #[derive(Default)]
 pub struct WalletTab {
+    /// The account view on show.
     view: View,
+    /// The wallet view on show.
+    wallet_view: WalletView,
+    /// The scope on show per wallet: the wallet row or an account row in the sidebar.
+    /// A wallet without an entry shows itself when it has several accounts, else its
+    /// one account.
+    scope: BTreeMap<String, Scope>,
+    /// The account selected per wallet as the page last saw it: a change (a sidebar
+    /// click, an account just created) shows that account.
+    account_seen: BTreeMap<String, String>,
     chain_filter: ChainFilter,
     funded_only: bool,
     rescan_depth: String,
@@ -473,6 +522,10 @@ pub struct WalletTab {
     estimate_generation: u64,
     /// History pages asked for, so a page isn't asked twice.
     history_asked: BTreeSet<(String, String)>,
+    /// Each wallet's sync state as the history last saw it: when it moves, pages that
+    /// failed are asked again (one asked while the SDK reloads the accounts on a
+    /// connect finds no account).
+    history_sync: BTreeMap<String, SyncView>,
     files_asked: bool,
     request_seq: u64,
     /// `WalletsState::notice_seq` when the history was last asked for: new activity
@@ -544,6 +597,21 @@ impl OfflineForm {
             .filter(|(text, acc, _)| text == self.text.trim() && acc == account)
             .map(|(_, _, s)| s)
     }
+}
+
+/// What a history table shows: the rows with their accounts, and what frames them.
+#[derive(Default)]
+struct HistoryRows<'a> {
+    rows: Vec<(&'a AccountView, &'a HistoryRow)>,
+    /// The shown accounts' addresses: an outgoing row's "paid to" is its first output
+    /// that isn't one of them.
+    own: BTreeSet<&'a str>,
+    /// Change and consolidation records, hidden unless "Show all records".
+    hidden: usize,
+    /// Records the wallet holds for the accounts in all.
+    total: u64,
+    loading: bool,
+    errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -793,6 +861,13 @@ impl WalletTab {
             for f in &files {
                 let open = self.is_shown(app, &f.file);
                 let selected = app.wallets.selected.as_deref() == Some(f.file.as_str());
+                let at_wallet = selected
+                    && open
+                    && app
+                        .wallets
+                        .open
+                        .get(&f.file)
+                        .is_some_and(|w| self.scope_of(&f.file, w) == Scope::Wallet);
                 ui.horizontal(|ui| {
                     wallet_icon(ui, open);
                     let text = RichText::new(f.display_name());
@@ -801,12 +876,12 @@ impl WalletTab {
                     } else {
                         text
                     };
-                    let r = ui.selectable_label(selected && open, text);
+                    let r = ui.selectable_label(at_wallet, text);
                     let r = r.on_hover_text(format!(
                         "File: {}.wallet\n{}",
                         f.file,
                         if open {
-                            "Open"
+                            "Open: click for the whole wallet"
                         } else {
                             "Locked: click to unlock"
                         }
@@ -814,6 +889,7 @@ impl WalletTab {
                     if r.clicked() {
                         if open {
                             app.wallets.selected = Some(f.file.clone());
+                            self.scope.insert(f.file.clone(), Scope::Wallet);
                         } else {
                             self.open_dialog(Dialog::Open {
                                 file: f.file.clone(),
@@ -845,7 +921,10 @@ impl WalletTab {
         let wallet = app.wallets.open[&file].clone();
         ui.add_space(CARD_GAP);
         card(ui, "Accounts", |ui| {
-            let selected_id = app.wallets.selected_account_of(&file).map(|a| a.id.clone());
+            // An account row is highlighted only while the page shows it.
+            let selected_id = (self.scope_of(&file, &wallet) == Scope::Account)
+                .then(|| app.wallets.selected_account_of(&file).map(|a| a.id.clone()))
+                .flatten();
             for (i, key) in wallet.keys.iter().enumerate() {
                 ui.horizontal(|ui| {
                     let name = key_name(key, i);
@@ -914,26 +993,47 @@ impl WalletTab {
                     .on_hover_text("Add another recovery phrase to this wallet")
                     .clicked()
                 {
-                    self.open_dialog(Dialog::AddKey {
-                        mnemonic: Pw::default(),
-                        use_passphrase: false,
-                        passphrase: Pw::default(),
-                        password: Pw::default(),
-                        accounts: "1".into(),
-                    });
+                    self.add_key_dialog();
                 }
                 if ui
                     .small_button("Add watch-only…")
                     .on_hover_text("Follow an account by its extended public key, without its keys")
                     .clicked()
                 {
-                    self.open_dialog(Dialog::ImportXpub {
-                        name: String::new(),
-                        xpub: String::new(),
-                        password: Pw::default(),
-                    });
+                    self.add_watch_only_dialog();
                 }
             });
+        });
+    }
+
+    /// The scope on show for a wallet: the one picked, else the wallet itself when it
+    /// has several accounts, its one account otherwise.
+    fn scope_of(&self, file: &str, wallet: &OpenWalletView) -> Scope {
+        self.scope
+            .get(file)
+            .copied()
+            .unwrap_or(if wallet.accounts.len() > 1 {
+                Scope::Wallet
+            } else {
+                Scope::Account
+            })
+    }
+
+    fn add_key_dialog(&mut self) {
+        self.open_dialog(Dialog::AddKey {
+            mnemonic: Pw::default(),
+            use_passphrase: false,
+            passphrase: Pw::default(),
+            password: Pw::default(),
+            accounts: "1".into(),
+        });
+    }
+
+    fn add_watch_only_dialog(&mut self) {
+        self.open_dialog(Dialog::ImportXpub {
+            name: String::new(),
+            xpub: String::new(),
+            password: Pw::default(),
         });
     }
 
@@ -988,6 +1088,15 @@ impl WalletTab {
         });
     }
 
+    fn find_accounts_dialog(&mut self, key: &KeyView) {
+        self.open_dialog(Dialog::FindAccounts {
+            key_id: key.id.clone(),
+            needs_passphrase: key.has_passphrase,
+            password: Pw::default(),
+            passphrase: Pw::default(),
+        });
+    }
+
     /// A key row's menu (⋯ and right-click).
     fn key_menu(&mut self, ui: &mut Ui, wallet: &OpenWalletView, key: &KeyView, index: usize) {
         if ui
@@ -1006,12 +1115,7 @@ impl WalletTab {
             )
             .clicked()
         {
-            self.open_dialog(Dialog::FindAccounts {
-                key_id: key.id.clone(),
-                needs_passphrase: key.has_passphrase,
-                password: Pw::default(),
-                passphrase: Pw::default(),
-            });
+            self.find_accounts_dialog(key);
             ui.close();
         }
         ui.separator();
@@ -1070,6 +1174,7 @@ impl WalletTab {
                 app.wallets
                     .selected_account
                     .insert(file.to_string(), a.id.clone());
+                self.scope.insert(file.to_string(), Scope::Account);
             }
             r.context_menu(|ui| {
                 if ui.button("Rename…").clicked() {
@@ -1106,23 +1211,54 @@ impl WalletTab {
             return;
         };
         let wallet = app.wallets.open[&file].clone();
-        let account_on_show = app.wallets.selected_account_of(&file).cloned();
-        // Header: the wallet and the account on show, the sync state, the views and the
-        // wallet's actions.
-        let title = match (&account_on_show, self.view) {
-            (_, View::Wallet) => format!("Wallet: {} | all accounts", wallet.file.display_name()),
-            (Some(a), _) => format!(
+        // The account selected changed (a sidebar click, an account just created): the
+        // page shows that account.
+        let selected_now = app.wallets.selected_account.get(&file).cloned();
+        if selected_now != self.account_seen.get(&file).cloned() {
+            match selected_now {
+                Some(id) => {
+                    self.account_seen.insert(file.clone(), id);
+                }
+                None => {
+                    self.account_seen.remove(&file);
+                }
+            }
+            self.scope.insert(file.clone(), Scope::Account);
+        }
+        let scope = self.scope_of(&file, &wallet);
+        let account_on_show = match scope {
+            Scope::Wallet => None,
+            Scope::Account => app.wallets.selected_account_of(&file).cloned(),
+        };
+        // Header: the wallet and the account on show, the sync state and the views.
+        let title = match (scope, &account_on_show) {
+            (Scope::Wallet, _) => format!(
+                "Wallet: {} | {}",
+                wallet.file.display_name(),
+                plural(wallet.accounts.len(), "account")
+            ),
+            (Scope::Account, Some(a)) => format!(
                 "Wallet: {} | Account: {}",
                 wallet.file.display_name(),
                 account_title(a)
             ),
-            (None, _) => format!("Wallet: {}", wallet.file.display_name()),
+            (Scope::Account, None) => format!("Wallet: {}", wallet.file.display_name()),
         };
         card_with_header(
             ui,
             &title,
             self,
             |ui, this| {
+                if scope == Scope::Account
+                    && ui
+                        .small_button("▴ Wallet")
+                        .on_hover_text(
+                            "The whole wallet: every account's holdings, history and UTXOs",
+                        )
+                        .clicked()
+                {
+                    this.scope.insert(file.clone(), Scope::Wallet);
+                }
                 if ui
                     .small_button("Lock")
                     .on_hover_text("Close the wallet; its password opens it again")
@@ -1130,49 +1266,6 @@ impl WalletTab {
                 {
                     send(cmd_tx, WalletCommand::Close(file.clone()));
                 }
-                ui.menu_button("⋯", |ui| {
-                    if ui.button("Rename…").clicked() {
-                        this.open_dialog(Dialog::RenameWallet {
-                            title: wallet.file.display_name().to_string(),
-                            password: Pw::default(),
-                        });
-                        ui.close();
-                    }
-                    if ui.button("Change password…").clicked() {
-                        this.open_dialog(Dialog::ChangePassword {
-                            old: Pw::default(),
-                            new: Pw::default(),
-                            again: Pw::default(),
-                        });
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui
-                        .button("Import labels (BIP329)…")
-                        .on_hover_text("Labels from Sparrow, Electrum or another x4kas")
-                        .clicked()
-                    {
-                        this.open_dialog(Dialog::ImportLabels {
-                            path: String::new(),
-                        });
-                        ui.close();
-                    }
-                    if ui
-                        .button("Export labels (BIP329)")
-                        .on_hover_text(
-                            "Address, transaction and output labels, under ~/.x4kas/exports/",
-                        )
-                        .clicked()
-                    {
-                        send(cmd_tx, WalletCommand::ExportLabels(file.clone()));
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Lock").clicked() {
-                        send(cmd_tx, WalletCommand::Close(file.clone()));
-                        ui.close();
-                    }
-                });
             },
             |ui, this| {
                 ui.horizontal(|ui| {
@@ -1212,37 +1305,77 @@ impl WalletTab {
                     });
                 }
                 ui.horizontal(|ui| {
-                    for v in View::MAIN {
-                        if ui.selectable_label(this.view == v, v.label()).clicked() {
-                            this.view = v;
-                        }
-                    }
-                    let tool = this.view.is_tool();
-                    let text = if tool {
-                        RichText::new(format!("Tools: {} ▾", this.view.label()))
-                            .color(theme::TEXT_BRIGHT)
-                    } else {
-                        RichText::new("Tools ▾")
-                    };
-                    ui.menu_button(text, |ui| {
-                        for v in View::TOOLS {
-                            if ui.selectable_label(this.view == v, v.label()).clicked() {
-                                this.view = v;
-                                ui.close();
+                    match scope {
+                        Scope::Wallet => {
+                            for v in WalletView::ALL {
+                                if ui
+                                    .selectable_label(this.wallet_view == v, v.label())
+                                    .clicked()
+                                {
+                                    this.wallet_view = v;
+                                }
                             }
                         }
-                    });
+                        Scope::Account => {
+                            for v in View::MAIN {
+                                if ui.selectable_label(this.view == v, v.label()).clicked() {
+                                    this.view = v;
+                                }
+                            }
+                            let tool = this.view.is_tool();
+                            let text = if tool {
+                                RichText::new(format!("Tools: {} ▾", this.view.label()))
+                                    .color(theme::TEXT_BRIGHT)
+                            } else {
+                                RichText::new("Tools ▾")
+                            };
+                            ui.menu_button(text, |ui| {
+                                for v in View::TOOLS {
+                                    if ui.selectable_label(this.view == v, v.label()).clicked() {
+                                        this.view = v;
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(kas_usd(app, spendable(&wallet)))
-                            .on_hover_text("Spendable across every account of the wallet");
-                        ui.label(RichText::new("Wallet total").color(theme::LABEL));
+                        match &account_on_show {
+                            Some(a) => {
+                                let b = a
+                                    .balance
+                                    .map(|_| kas_usd(app, spendable_of(a)))
+                                    .unwrap_or_else(|| "—".into());
+                                ui.label(b).on_hover_text(format!(
+                                    "Spendable now in this account | wallet total {}",
+                                    kas_u(app, spendable(&wallet))
+                                ));
+                                ui.label(RichText::new("Spendable").color(theme::LABEL));
+                            }
+                            None => {
+                                ui.label(kas_usd(app, spendable(&wallet)))
+                                    .on_hover_text("Spendable across every account of the wallet");
+                                ui.label(RichText::new("Wallet total").color(theme::LABEL));
+                            }
+                        }
                     });
                 });
             },
         );
         ui.add_space(CARD_GAP);
-        if self.view == View::Wallet {
-            self.wallet_overview(ui, app, cmd_tx, &file, &wallet, table_height);
+        if scope == Scope::Wallet {
+            match self.wallet_view {
+                WalletView::Overview => {
+                    self.wallet_overview(ui, app, cmd_tx, &file, &wallet, table_height)
+                }
+                WalletView::History => {
+                    self.wallet_history(ui, app, cmd_tx, &file, &wallet, table_height)
+                }
+                WalletView::Utxos => {
+                    self.wallet_utxos(ui, app, cmd_tx, &file, &wallet, table_height)
+                }
+                WalletView::Keys => self.wallet_keys(ui, app, cmd_tx, &file, &wallet),
+            }
             return;
         }
         let Some(account) = account_on_show else {
@@ -1252,7 +1385,6 @@ impl WalletTab {
             return;
         };
         match self.view {
-            View::Wallet => {}
             View::Overview => self.overview(ui, app, cmd_tx, &file, &account, &wallet),
             View::Send => self.send_view(ui, app, cmd_tx, &file, &account, &wallet),
             View::Receive => self.receive_view(ui, app, cmd_tx, &file, &account, table_height),
@@ -1376,23 +1508,14 @@ impl WalletTab {
                 });
                 if wallet.accounts.len() > 1 {
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "Wallet total: {} across {} accounts",
-                                kas_usd(app, spendable(wallet)),
-                                wallet.accounts.len()
-                            ))
-                            .weak(),
-                        );
-                        if ui
-                            .small_button("Wallet ▸")
-                            .on_hover_text("Every account's holdings and activity")
-                            .clicked()
-                        {
-                            self.view = View::Wallet;
-                        }
-                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "Wallet total: {} across {} accounts",
+                            kas_usd(app, spendable(wallet)),
+                            wallet.accounts.len()
+                        ))
+                        .weak(),
+                    );
                 }
             });
             card(right, "Receive", |ui| {
@@ -1493,6 +1616,8 @@ impl WalletTab {
 
     /// The whole wallet: every account's holdings, then the newest activity across
     /// them. A click on an account opens its Overview.
+    /// The whole wallet: its balance, each account's holdings (a click opens the
+    /// account) and the newest activity across accounts.
     fn wallet_overview(
         &mut self,
         ui: &mut Ui,
@@ -1504,10 +1629,51 @@ impl WalletTab {
     ) {
         let app: &App = app_mut;
         let with_usd = price(app).is_some();
+        let n = wallet.accounts.len();
+        let total = wallet.total();
+        let frozen: u64 = wallet
+            .accounts
+            .iter()
+            .flat_map(|a| a.utxos.iter())
+            .filter(|u| u.frozen)
+            .map(|u| u.amount)
+            .sum();
+        card(ui, "Balance", |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(kas_u(app, spendable(wallet)))
+                        .size(HERO_FONT)
+                        .color(theme::TEXT_BRIGHT),
+                );
+                if let Some(u) = usd(app, spendable(wallet)) {
+                    ui.label(RichText::new(u).weak());
+                }
+            });
+            ui.label(RichText::new(format!("spendable across {}", plural(n, "account"))).weak())
+                .on_hover_text("Mature UTXOs that aren't frozen, every account together");
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "pending {} | outgoing {} | frozen {} | UTXOs: {} mature, {} pending, {} \
+                     stasis",
+                    kas_u(app, total.pending),
+                    kas_u(app, total.outgoing),
+                    kas_u(app, frozen),
+                    total.mature_utxos,
+                    total.pending_utxos,
+                    total.stasis_utxos
+                ))
+                .weak(),
+            )
+            .on_hover_text(
+                "Pending: received, not matured yet. Outgoing: spent by a transaction of \
+                 yours the node hasn't accepted yet. Frozen: kept out of automatic selection.",
+            );
+        });
+        ui.add_space(CARD_GAP);
         let mut pick: Option<String> = None;
         card(ui, "Holdings", |ui| {
             let row_height = table_row_height(ui);
-            let n = wallet.accounts.len();
             if n == 0 {
                 placeholder(ui, "This wallet has no account yet: add one in the list.");
                 return;
@@ -1580,24 +1746,6 @@ impl WalletTab {
                     }
                 });
             });
-            let total = wallet.total();
-            let frozen: u64 = wallet
-                .accounts
-                .iter()
-                .flat_map(|a| a.utxos.iter())
-                .filter(|u| u.frozen)
-                .map(|u| u.amount)
-                .sum();
-            ui.label(
-                RichText::new(format!(
-                    "{} accounts | spendable {} | pending {} | frozen {}",
-                    n,
-                    kas_usd(app, spendable(wallet)),
-                    kas_u(app, total.pending),
-                    kas_u(app, frozen)
-                ))
-                .weak(),
-            );
         });
         ui.add_space(CARD_GAP);
         // The newest records of every account, merged.
@@ -1620,54 +1768,409 @@ impl WalletTab {
                 .then(y.1.block_daa_score.cmp(&x.1.block_daa_score))
         });
         rows.truncate(WALLET_ACTIVITY_ROWS);
-        card(ui, "Recent activity across accounts", |ui| {
-            if rows.is_empty() {
+        card_with_header(
+            ui,
+            "Recent activity",
+            self,
+            |ui, this| {
+                if ui
+                    .small_button("History ▸")
+                    .on_hover_text("Every account's history, merged")
+                    .clicked()
+                {
+                    this.wallet_view = WalletView::History;
+                }
+            },
+            |ui, _this| {
+                if rows.is_empty() {
+                    placeholder(
+                        ui,
+                        if loading {
+                            "Loading…"
+                        } else {
+                            "No transactions yet"
+                        },
+                    );
+                    return;
+                }
+                let row_height = table_row_height(ui);
+                let table = page_table(ui, height.min(row_height * (rows.len() as f32 + 1.5)))
+                    .id_salt("wallet_activity")
+                    .column(Column::exact(150.0))
+                    .column(Column::exact(130.0))
+                    .column(Column::exact(110.0))
+                    .column(Column::exact(120.0))
+                    .column(Column::remainder().at_least(160.0).clip(true));
+                table_header(table, &["Time", "Account", "Kind", "Amount", "Transaction"]).body(
+                    |body| {
+                        body.rows(row_height, rows.len(), |mut row| {
+                            let (account, r) = &rows[row.index()];
+                            row.col(|ui| {
+                                history_time(ui, r);
+                            });
+                            row.col(|ui| {
+                                ui.label(account);
+                            });
+                            row.col(|ui| {
+                                history_kind(ui, r);
+                            });
+                            row.col(|ui| {
+                                ui.label(history_amount(r));
+                            });
+                            row.col(|ui| transaction_id(ui, &r.txid));
+                        });
+                    },
+                );
+            },
+        );
+        if let Some(id) = pick {
+            self.show_account(app_mut, file, id);
+            self.view = View::Overview;
+        }
+    }
+
+    /// Show an account of the wallet: select it and switch the page to it.
+    fn show_account(&mut self, app: &mut App, file: &str, id: String) {
+        app.wallets
+            .selected_account
+            .insert(file.to_string(), id.clone());
+        self.account_seen.insert(file.to_string(), id);
+        self.scope.insert(file.to_string(), Scope::Account);
+    }
+
+    /// Every account's history, merged newest first, with the account on each row.
+    fn wallet_history(
+        &mut self,
+        ui: &mut Ui,
+        app: &App,
+        cmd_tx: &CommandSender,
+        file: &str,
+        wallet: &OpenWalletView,
+        height: f32,
+    ) {
+        let pages: Vec<(&AccountView, HistoryPage)> = wallet
+            .accounts
+            .iter()
+            .map(|a| (a, self.ensure_history(app, cmd_tx, file, a)))
+            .collect();
+        let refs: Vec<(&AccountView, &HistoryPage)> = pages.iter().map(|(a, p)| (*a, p)).collect();
+        let h = self.history_rows(&refs, true);
+        card_with_header(
+            ui,
+            "History",
+            self,
+            |ui, this| {
+                ui.add(
+                    TextEdit::singleline(&mut this.history_filter)
+                        .hint_text("filter: account, label, address, txid")
+                        .desired_width(200.0),
+                );
+                ui.checkbox(&mut this.history_all, "Show all records")
+                    .on_hover_text(
+                        "Change outputs and consolidation steps too: the wallet's own \
+                         bookkeeping, hidden by default",
+                    );
+                ui.menu_button("Export CSV ▾", |ui| {
+                    for a in &wallet.accounts {
+                        if ui.button(account_title(a)).clicked() {
+                            send(
+                                cmd_tx,
+                                WalletCommand::ExportHistory {
+                                    file: file.into(),
+                                    account: a.id.clone(),
+                                },
+                            );
+                            ui.close();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("One account's whole history, with labels, under ~/.x4kas/exports/");
+                if ui.small_button("⟳").on_hover_text("Reload").clicked() {
+                    for a in &wallet.accounts {
+                        send(
+                            cmd_tx,
+                            WalletCommand::History {
+                                file: file.into(),
+                                account: a.id.clone(),
+                                start: 0,
+                                count: HISTORY_PAGE,
+                            },
+                        );
+                    }
+                }
+            },
+            |ui, this| {
+                if !this.history_body(ui, app, file, &h, true, height) {
+                    return;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} of {} records shown across {}",
+                            h.rows.len(),
+                            h.total,
+                            plural(wallet.accounts.len(), "account")
+                        ))
+                        .weak(),
+                    );
+                    if h.hidden > 0 && !this.history_all {
+                        ui.label(
+                            RichText::new(format!(
+                                "| {} change and consolidation records hidden",
+                                h.hidden
+                            ))
+                            .weak(),
+                        );
+                    }
+                    let more: Vec<&(&AccountView, HistoryPage)> = pages
+                        .iter()
+                        .filter(|(_, p)| (p.rows.len() as u64) < p.total)
+                        .collect();
+                    if h.loading {
+                        ui.label(RichText::new("loading…").weak());
+                    } else if !more.is_empty()
+                        && ui
+                            .button("Load older")
+                            .on_hover_text("The next page of every account that has one")
+                            .clicked()
+                    {
+                        for (a, p) in more {
+                            send(
+                                cmd_tx,
+                                WalletCommand::History {
+                                    file: file.into(),
+                                    account: a.id.clone(),
+                                    start: p.rows.len() as u64,
+                                    count: HISTORY_PAGE,
+                                },
+                            );
+                        }
+                    }
+                });
+            },
+        );
+    }
+
+    /// Every account's UTXOs, with the account on each row. Selection, freezing and
+    /// "Select spendable" work across accounts; a send needs the selection within one.
+    fn wallet_utxos(
+        &mut self,
+        ui: &mut Ui,
+        app_mut: &mut App,
+        cmd_tx: &CommandSender,
+        file: &str,
+        wallet: &OpenWalletView,
+        height: f32,
+    ) {
+        let app: &App = app_mut;
+        let accounts: Vec<&AccountView> = wallet.accounts.iter().collect();
+        let mut go_send: Option<(String, SendForm)> = None;
+        card(ui, "UTXOs", |ui| {
+            go_send = self.utxo_controls(ui, app, cmd_tx, file, &accounts);
+            let truncated: Vec<String> = accounts
+                .iter()
+                .filter(|a| a.utxos_truncated)
+                .map(|a| account_title(a))
+                .collect();
+            if !truncated.is_empty() {
+                ui.label(
+                    RichText::new(format!(
+                        "Only the newest UTXOs of {} are listed",
+                        truncated.join(", ")
+                    ))
+                    .color(theme::WARN),
+                );
+            }
+            self.utxo_filter_row(ui);
+            let shown = shown_utxos(
+                accounts
+                    .iter()
+                    .flat_map(|a| a.utxos.iter().map(move |u| (*a, u))),
+                &self.utxo_filter,
+                self.utxo_state,
+                self.utxo_sort,
+            );
+            if shown.is_empty() {
                 placeholder(
                     ui,
-                    if loading {
-                        "Loading…"
+                    if accounts.iter().all(|a| a.utxos.is_empty()) {
+                        "No UTXOs: the wallet holds nothing"
                     } else {
-                        "No transactions yet"
+                        "No UTXO matches the filter"
                     },
                 );
                 return;
             }
-            let row_height = table_row_height(ui);
-            let table = page_table(ui, height.min(row_height * (rows.len() as f32 + 1.5)))
-                .id_salt("wallet_activity")
-                .column(Column::exact(150.0))
-                .column(Column::exact(130.0))
-                .column(Column::exact(110.0))
-                .column(Column::exact(120.0))
-                .column(Column::remainder().at_least(160.0).clip(true));
-            table_header(table, &["Time", "Account", "Kind", "Amount", "Transaction"]).body(
-                |body| {
-                    body.rows(row_height, rows.len(), |mut row| {
-                        let (account, r) = &rows[row.index()];
-                        row.col(|ui| {
-                            history_time(ui, r);
-                        });
-                        row.col(|ui| {
-                            ui.label(account);
-                        });
-                        row.col(|ui| {
-                            history_kind(ui, r);
-                        });
-                        row.col(|ui| {
-                            ui.label(history_amount(r));
-                        });
-                        row.col(|ui| transaction_id(ui, &r.txid));
+            self.utxo_table(ui, app, file, &shown, true, height);
+            utxo_footer(ui, app, shown.len(), &accounts);
+        });
+        if let Some((account, form)) = go_send {
+            self.show_account(app_mut, file, account.clone());
+            self.start_send((file.to_string(), account), form);
+        }
+    }
+
+    /// The wallet's keys with their backup state and accounts, and the wallet file
+    /// itself: its name, password and labels.
+    fn wallet_keys(
+        &mut self,
+        ui: &mut Ui,
+        _app: &App,
+        cmd_tx: &CommandSender,
+        file: &str,
+        wallet: &OpenWalletView,
+    ) {
+        card(ui, "Keys", |ui| {
+            if wallet.keys.is_empty() {
+                placeholder(
+                    ui,
+                    "No recovery phrase: the wallet holds only watch-only accounts",
+                );
+            }
+            for (i, key) in wallet.keys.iter().enumerate() {
+                let accounts = wallet
+                    .accounts
+                    .iter()
+                    .filter(|a| a.key_id.as_deref() == Some(key.id.as_str()))
+                    .count();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("🔑 {}", key_name(key, i))).color(theme::TEXT_BRIGHT),
+                    )
+                    .on_hover_text(format!("A recovery phrase (BIP32 key)\nId: {}", key.id));
+                    ui.label(
+                        RichText::new(format!(
+                            "| {} | {}",
+                            plural(accounts, "account"),
+                            if key.has_passphrase {
+                                "with a BIP39 passphrase"
+                            } else {
+                                "no BIP39 passphrase"
+                            }
+                        ))
+                        .weak(),
+                    );
+                    if key.backed_up {
+                        ui.label(RichText::new("| backed up").color(theme::OK))
+                            .on_hover_text("Its recovery phrase was written down and checked");
+                    } else {
+                        ui.label(RichText::new("| ⚠ not backed up").color(theme::WARN))
+                            .on_hover_text(
+                                "Without its recovery phrase, a lost file or password loses \
+                                 the funds",
+                            );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button(if key.backed_up {
+                                "Show recovery phrase…"
+                            } else {
+                                "Back up recovery phrase…"
+                            })
+                            .clicked()
+                        {
+                            self.backup_dialog(key, i);
+                        }
+                        if ui
+                            .small_button("Find used accounts…")
+                            .on_hover_text(
+                                "Look on the node for this key's accounts that hold or held \
+                                 funds and add those the wallet lacks",
+                            )
+                            .clicked()
+                        {
+                            self.find_accounts_dialog(key);
+                        }
+                        if ui
+                            .small_button("New account…")
+                            .on_hover_text("A new HD account on this key, at the next BIP44 index")
+                            .clicked()
+                        {
+                            self.new_account_dialog(wallet, key);
+                        }
                     });
-                },
+                });
+            }
+            let watch = wallet
+                .accounts
+                .iter()
+                .filter(|a| a.key_id.is_none())
+                .count();
+            if watch > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "👁 {} watch-only: followed by their extended public keys, without keys \
+                         to sign",
+                        plural(watch, "account")
+                    ))
+                    .weak(),
+                );
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Add key…")
+                    .on_hover_text("Add another recovery phrase to this wallet")
+                    .clicked()
+                {
+                    self.add_key_dialog();
+                }
+                if ui
+                    .button("Add watch-only…")
+                    .on_hover_text("Follow an account by its extended public key, without its keys")
+                    .clicked()
+                {
+                    self.add_watch_only_dialog();
+                }
+            });
+        });
+        ui.add_space(CARD_GAP);
+        card(ui, "Wallet file", |ui| {
+            kv_grid(ui, "wallet_file", |ui| {
+                kv(ui, "Name", wallet.file.display_name());
+                kv(ui, "File", format!("{file}.wallet"));
+                kv(ui, "Network", &wallet.network);
+                kv(ui, "Accounts", wallet.accounts.len().to_string());
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("Rename…").clicked() {
+                    self.open_dialog(Dialog::RenameWallet {
+                        title: wallet.file.display_name().to_string(),
+                        password: Pw::default(),
+                    });
+                }
+                if ui.button("Change password…").clicked() {
+                    self.open_dialog(Dialog::ChangePassword {
+                        old: Pw::default(),
+                        new: Pw::default(),
+                        again: Pw::default(),
+                    });
+                }
+                if ui
+                    .button("Import labels (BIP329)…")
+                    .on_hover_text("Labels from Sparrow, Electrum or another x4kas")
+                    .clicked()
+                {
+                    self.open_dialog(Dialog::ImportLabels {
+                        path: String::new(),
+                    });
+                }
+                if ui
+                    .button("Export labels (BIP329)")
+                    .on_hover_text(
+                        "Address, transaction and output labels, under ~/.x4kas/exports/",
+                    )
+                    .clicked()
+                {
+                    send(cmd_tx, WalletCommand::ExportLabels(file.to_string()));
+                }
+            });
+            ui.label(
+                RichText::new("Labels are kept beside the wallet file, not encrypted.").weak(),
             );
         });
-        if let Some(id) = pick {
-            app_mut
-                .wallets
-                .selected_account
-                .insert(file.to_string(), id);
-            self.view = View::Overview;
-        }
     }
 
     /// The receive address on show for an account: one picked among those derived
@@ -1705,6 +2208,19 @@ impl WalletTab {
         if app.wallets.notice_seq != self.history_seq {
             self.history_seq = app.wallets.notice_seq;
             self.history_asked.clear();
+        }
+        if let Some(w) = app.wallets.open.get(file)
+            && self.history_sync.get(file) != Some(&w.sync)
+        {
+            self.history_sync.insert(file.to_string(), w.sync.clone());
+            self.history_asked.retain(|k| {
+                k.0 != file
+                    || !app
+                        .wallets
+                        .history
+                        .get(k)
+                        .is_some_and(|p| p.error.is_some())
+            });
         }
         if self.history_asked.insert(key.clone()) {
             send(
@@ -2317,167 +2833,19 @@ impl WalletTab {
         a: &AccountView,
         height: f32,
     ) {
-        let key = (file.to_string(), a.id.clone());
-        // Forget selected outpoints that are gone.
-        let present: BTreeSet<Outpoint> = a.utxos.iter().map(|u| u.outpoint.clone()).collect();
-        let selection = self.selection.entry(key.clone()).or_default();
-        selection.retain(|o| present.contains(o));
-        let selected_total: u64 = a
-            .utxos
-            .iter()
-            .filter(|u| selection.contains(&u.outpoint))
-            .map(|u| u.amount)
-            .sum();
-        let n = selection.len();
-        let total: u64 = a.utxos.iter().map(|u| u.amount).sum();
-        let frozen: Vec<&UtxoRow> = a.utxos.iter().filter(|u| u.frozen).collect();
-        let frozen_total: u64 = frozen.iter().map(|u| u.amount).sum();
-        let mut go_send: Option<SendForm> = None;
+        let mut go_send: Option<(String, SendForm)> = None;
         card(ui, "UTXOs", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(format!("{n} selected | {}", kas_u(app, selected_total))).color(
-                        if n > 0 {
-                            theme::TEXT_BRIGHT
-                        } else {
-                            theme::TEXT
-                        },
-                    ),
-                );
-                let watch = a.watch_only;
-                ui.add_enabled_ui(n > 0 && !watch, |ui| {
-                    ui.menu_button("Send ▾", |ui| {
-                        if ui
-                            .button("Send exactly these…")
-                            .on_hover_text("Open Send with only these as inputs")
-                            .clicked()
-                        {
-                            go_send = Some(SendForm {
-                                coins: CoinMode::Exactly,
-                                open_advanced: Some(true),
-                                ..Default::default()
-                            });
-                            ui.close();
-                        }
-                        if ui
-                            .button("Spend these first…")
-                            .on_hover_text("Open Send using these first, then automatic selection")
-                            .clicked()
-                        {
-                            go_send = Some(SendForm {
-                                coins: CoinMode::Prefer,
-                                open_advanced: Some(true),
-                                ..Default::default()
-                            });
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui
-                            .button("Consolidate…")
-                            .on_hover_text(
-                                "Compound these into one UTXO on the account's change address",
-                            )
-                            .clicked()
-                        {
-                            go_send = Some(SendForm {
-                                consolidate: true,
-                                coins: CoinMode::Exactly,
-                                ..Default::default()
-                            });
-                            ui.close();
-                        }
-                    })
-                    .response
-                    .on_disabled_hover_text(if watch {
-                        "A watch-only account can't sign"
-                    } else {
-                        "Select UTXOs first"
-                    });
-                });
-                let sel: Vec<Outpoint> = self
-                    .selection
-                    .get(&key)
-                    .map(|s| s.iter().cloned().collect())
-                    .unwrap_or_default();
-                if ui
-                    .add_enabled(n > 0, Button::new("Freeze"))
-                    .on_hover_text("Automatic selection won't spend them")
-                    .clicked()
-                {
-                    send(
-                        cmd_tx,
-                        WalletCommand::Freeze {
-                            file: file.into(),
-                            account: a.id.clone(),
-                            outpoints: sel.clone(),
-                            frozen: true,
-                        },
-                    );
-                }
-                if ui.add_enabled(n > 0, Button::new("Unfreeze")).clicked() {
-                    send(
-                        cmd_tx,
-                        WalletCommand::Freeze {
-                            file: file.into(),
-                            account: a.id.clone(),
-                            outpoints: sel,
-                            frozen: false,
-                        },
-                    );
-                }
-                ui.separator();
-                if ui
-                    .small_button("Select spendable")
-                    .on_hover_text("Every mature UTXO that isn't frozen")
-                    .clicked()
-                {
-                    let sel = self.selection.entry(key.clone()).or_default();
-                    for u in a
-                        .utxos
-                        .iter()
-                        .filter(|u| u.state == UtxoState::Mature && !u.frozen)
-                    {
-                        sel.insert(u.outpoint.clone());
-                    }
-                }
-                if ui
-                    .add_enabled(n > 0, Button::new("Clear").small())
-                    .clicked()
-                {
-                    self.selection.entry(key.clone()).or_default().clear();
-                }
-            });
+            go_send = self.utxo_controls(ui, app, cmd_tx, file, &[a]);
             if a.utxos_truncated {
                 ui.label(RichText::new("Only the newest UTXOs are listed").color(theme::WARN));
             }
-            ui.horizontal(|ui| {
-                ui.add(
-                    TextEdit::singleline(&mut self.utxo_filter)
-                        .hint_text("filter: address, outpoint or label")
-                        .desired_width(260.0),
-                );
-                egui::ComboBox::from_id_salt("wallet_utxo_state")
-                    .selected_text(self.utxo_state.map_or("Any state", |s| s.label()))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.utxo_state, None, "Any state");
-                        for st in [
-                            UtxoState::Mature,
-                            UtxoState::Pending,
-                            UtxoState::Stasis,
-                            UtxoState::Spending,
-                        ] {
-                            ui.selectable_value(&mut self.utxo_state, Some(st), st.label());
-                        }
-                    });
-                egui::ComboBox::from_id_salt("wallet_utxo_sort")
-                    .selected_text(self.utxo_sort.label())
-                    .show_ui(ui, |ui| {
-                        for o in UtxoSort::ALL {
-                            ui.selectable_value(&mut self.utxo_sort, o, o.label());
-                        }
-                    });
-            });
-            let shown = shown_utxos(a, &self.utxo_filter, self.utxo_state, self.utxo_sort);
+            self.utxo_filter_row(ui);
+            let shown = shown_utxos(
+                a.utxos.iter().map(|u| (a, u)),
+                &self.utxo_filter,
+                self.utxo_state,
+                self.utxo_sort,
+            );
             if shown.is_empty() {
                 placeholder(
                     ui,
@@ -2489,141 +2857,366 @@ impl WalletTab {
                 );
                 return;
             }
-            let daa = app.wallets.open.get(file).and_then(|w| w.daa_score);
-            let with_usd = price(app).is_some();
-            let row_height = table_row_height(ui);
-            // Fixed-width id columns: the ids are fitted to them, so the row never
-            // outgrows the card.
-            let mut table = page_table(ui, height)
-                .column(Column::auto().at_least(24.0))
-                .column(Column::exact(200.0))
-                .column(Column::remainder().at_least(160.0))
-                .column(Column::auto().at_least(70.0))
-                .column(Column::auto().at_least(90.0));
-            if with_usd {
-                table = table.column(Column::auto().at_least(70.0));
+            self.utxo_table(ui, app, file, &shown, false, height);
+            utxo_footer(ui, app, shown.len(), &[a]);
+        });
+        if let Some((account, form)) = go_send {
+            self.start_send((file.to_string(), account), form);
+        }
+    }
+
+    /// The UTXO toolbar over the accounts shown: the selection's count and amount,
+    /// Send ▾ (the selection must lie within one account: a transaction spends one
+    /// account's UTXOs), Freeze/Unfreeze, Select spendable and Clear. Returns the
+    /// account and form of a send to start.
+    fn utxo_controls(
+        &mut self,
+        ui: &mut Ui,
+        app: &App,
+        cmd_tx: &CommandSender,
+        file: &str,
+        accounts: &[&AccountView],
+    ) -> Option<(String, SendForm)> {
+        // Forget selected outpoints that are gone, then take each account's selection.
+        let mut picked: Vec<(&AccountView, Vec<Outpoint>)> = Vec::new();
+        for a in accounts {
+            let present: BTreeSet<&Outpoint> = a.utxos.iter().map(|u| &u.outpoint).collect();
+            let key = (file.to_string(), a.id.clone());
+            let Some(sel) = self.selection.get_mut(&key) else {
+                continue;
+            };
+            sel.retain(|o| present.contains(o));
+            if !sel.is_empty() {
+                picked.push((a, sel.iter().cloned().collect()));
             }
-            let table = table
-                .column(Column::auto().at_least(60.0))
-                .column(Column::auto().at_least(80.0))
-                .column(Column::auto().at_least(80.0));
-            let selection = self.selection.entry(key.clone()).or_default();
-            let mut edit_label: Option<(String, Option<String>)> = None;
-            let mut titles = vec!["", "Outpoint", "Address", "Chain", "Amount"];
-            if with_usd {
-                titles.push("USD");
-            }
-            titles.extend(["Age", "State", "Label"]);
-            table_header(table, &titles).body(|body| {
-                body.rows(row_height, shown.len(), |mut row| {
-                    let u = shown[row.index()];
-                    let mut on = selection.contains(&u.outpoint);
-                    let before = on;
-                    row.col(|ui| {
-                        ui.checkbox(&mut on, "");
-                    });
-                    row.col(|ui| {
-                        transaction_id(ui, &u.outpoint.txid);
-                        ui.label(RichText::new(format!(":{}", u.outpoint.index)).weak());
-                    });
-                    // The account's own address: no label chip (it would name this account).
-                    row.col(|ui| address_bare(ui, &u.address));
-                    row.col(|ui| {
-                        ui.label(
-                            u.chain
-                                .map(|(c, i)| format!("{} {i}", c.label()))
-                                .unwrap_or_else(|| "—".into()),
-                        );
-                    });
-                    row.col(|ui| {
-                        ui.label(kas(u.amount));
-                    });
-                    if with_usd {
-                        row.col(|ui| {
-                            ui.label(
-                                RichText::new(usd(app, u.amount).unwrap_or("—".into())).weak(),
-                            );
-                        });
+        }
+        let n: usize = picked.iter().map(|(_, v)| v.len()).sum();
+        let selected_total: u64 = picked
+            .iter()
+            .flat_map(|(a, v)| a.utxos.iter().filter(|u| v.contains(&u.outpoint)))
+            .map(|u| u.amount)
+            .sum();
+        // The one account the selection lies in, if it does.
+        let one = (picked.len() == 1).then(|| picked[0].0);
+        let mut go_send: Option<(String, SendForm)> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("{n} selected | {}", kas_u(app, selected_total))).color(
+                    if n > 0 {
+                        theme::TEXT_BRIGHT
+                    } else {
+                        theme::TEXT
+                    },
+                ),
+            );
+            let can_send = one.is_some_and(|a| !a.watch_only);
+            ui.add_enabled_ui(can_send, |ui| {
+                ui.menu_button("Send ▾", |ui| {
+                    let Some(a) = one else {
+                        return;
+                    };
+                    if ui
+                        .button("Send exactly these…")
+                        .on_hover_text("Open Send with only these as inputs")
+                        .clicked()
+                    {
+                        go_send = Some((
+                            a.id.clone(),
+                            SendForm {
+                                coins: CoinMode::Exactly,
+                                open_advanced: Some(true),
+                                ..Default::default()
+                            },
+                        ));
+                        ui.close();
                     }
+                    if ui
+                        .button("Spend these first…")
+                        .on_hover_text("Open Send using these first, then automatic selection")
+                        .clicked()
+                    {
+                        go_send = Some((
+                            a.id.clone(),
+                            SendForm {
+                                coins: CoinMode::Prefer,
+                                open_advanced: Some(true),
+                                ..Default::default()
+                            },
+                        ));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui
+                        .button("Consolidate…")
+                        .on_hover_text(
+                            "Compound these into one UTXO on the account's change address",
+                        )
+                        .clicked()
+                    {
+                        go_send = Some((
+                            a.id.clone(),
+                            SendForm {
+                                consolidate: true,
+                                coins: CoinMode::Exactly,
+                                ..Default::default()
+                            },
+                        ));
+                        ui.close();
+                    }
+                })
+                .response
+                .on_disabled_hover_text(if n == 0 {
+                    "Select UTXOs first"
+                } else if one.is_none() {
+                    "A transaction spends one account's UTXOs: select within one account"
+                } else {
+                    "A watch-only account can't sign"
+                });
+            });
+            if ui
+                .add_enabled(n > 0, Button::new("Freeze"))
+                .on_hover_text("Automatic selection won't spend them")
+                .clicked()
+            {
+                for (a, outpoints) in &picked {
+                    send(
+                        cmd_tx,
+                        WalletCommand::Freeze {
+                            file: file.into(),
+                            account: a.id.clone(),
+                            outpoints: outpoints.clone(),
+                            frozen: true,
+                        },
+                    );
+                }
+            }
+            if ui.add_enabled(n > 0, Button::new("Unfreeze")).clicked() {
+                for (a, outpoints) in &picked {
+                    send(
+                        cmd_tx,
+                        WalletCommand::Freeze {
+                            file: file.into(),
+                            account: a.id.clone(),
+                            outpoints: outpoints.clone(),
+                            frozen: false,
+                        },
+                    );
+                }
+            }
+            ui.separator();
+            if ui
+                .small_button("Select spendable")
+                .on_hover_text("Every mature UTXO that isn't frozen")
+                .clicked()
+            {
+                for a in accounts {
+                    let sel = self
+                        .selection
+                        .entry((file.to_string(), a.id.clone()))
+                        .or_default();
+                    for u in a
+                        .utxos
+                        .iter()
+                        .filter(|u| u.state == UtxoState::Mature && !u.frozen)
+                    {
+                        sel.insert(u.outpoint.clone());
+                    }
+                }
+            }
+            if ui
+                .add_enabled(n > 0, Button::new("Clear").small())
+                .clicked()
+            {
+                for a in accounts {
+                    if let Some(sel) = self.selection.get_mut(&(file.to_string(), a.id.clone())) {
+                        sel.clear();
+                    }
+                }
+            }
+        });
+        go_send
+    }
+
+    /// The UTXO list's filter, state and order fields.
+    fn utxo_filter_row(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut self.utxo_filter)
+                    .hint_text("filter: address, outpoint or label")
+                    .desired_width(260.0),
+            );
+            egui::ComboBox::from_id_salt("wallet_utxo_state")
+                .selected_text(self.utxo_state.map_or("Any state", |s| s.label()))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.utxo_state, None, "Any state");
+                    for st in [
+                        UtxoState::Mature,
+                        UtxoState::Pending,
+                        UtxoState::Stasis,
+                        UtxoState::Spending,
+                    ] {
+                        ui.selectable_value(&mut self.utxo_state, Some(st), st.label());
+                    }
+                });
+            egui::ComboBox::from_id_salt("wallet_utxo_sort")
+                .selected_text(self.utxo_sort.label())
+                .show_ui(ui, |ui| {
+                    for o in UtxoSort::ALL {
+                        ui.selectable_value(&mut self.utxo_sort, o, o.label());
+                    }
+                });
+        });
+    }
+
+    /// The UTXO table: a checkbox (or a row click) selects, each row with its account
+    /// across the wallet (`with_account`, which leaves out the label column to fit).
+    fn utxo_table(
+        &mut self,
+        ui: &mut Ui,
+        app: &App,
+        file: &str,
+        rows: &[(&AccountView, &UtxoRow)],
+        with_account: bool,
+        height: f32,
+    ) {
+        let daa = app.wallets.open.get(file).and_then(|w| w.daa_score);
+        let with_usd = price(app).is_some();
+        let with_label = !with_account;
+        let row_height = table_row_height(ui);
+        // Fixed-width id columns: the ids are fitted to them, so the row never
+        // outgrows the card.
+        let mut table = page_table(ui, height).column(Column::auto().at_least(24.0));
+        if with_account {
+            table = table.column(Column::exact(110.0).clip(true));
+        }
+        let mut table = table
+            .column(Column::exact(if with_account { 170.0 } else { 200.0 }))
+            .column(Column::remainder().at_least(if with_account { 120.0 } else { 160.0 }))
+            .column(Column::auto().at_least(70.0))
+            .column(Column::auto().at_least(90.0));
+        if with_usd {
+            table = table.column(Column::auto().at_least(70.0));
+        }
+        let mut table = table
+            .column(Column::auto().at_least(60.0))
+            .column(Column::auto().at_least(80.0));
+        if with_label {
+            table = table.column(Column::auto().at_least(80.0));
+        }
+        let mut titles = vec![""];
+        if with_account {
+            titles.push("Account");
+        }
+        titles.extend(["Outpoint", "Address", "Chain", "Amount"]);
+        if with_usd {
+            titles.push("USD");
+        }
+        titles.extend(["Age", "State"]);
+        if with_label {
+            titles.push("Label");
+        }
+        let mut toggles: Vec<(String, Outpoint, bool)> = Vec::new();
+        let mut edit_label: Option<(String, Option<String>)> = None;
+        let selection = &self.selection;
+        table_header(table, &titles).body(|body| {
+            body.rows(row_height, rows.len(), |mut row| {
+                let (a, u) = rows[row.index()];
+                let mut on = selection
+                    .get(&(file.to_string(), a.id.clone()))
+                    .is_some_and(|s| s.contains(&u.outpoint));
+                let before = on;
+                row.col(|ui| {
+                    ui.checkbox(&mut on, "");
+                });
+                if with_account {
                     row.col(|ui| {
-                        match daa.map(|d| d.saturating_sub(u.block_daa_score)) {
-                            Some(c) => ui.label(age_text(c)).on_hover_text(format!(
-                                "{} confirmations (DAA score {})",
-                                format_number(c),
-                                format_number(u.block_daa_score)
-                            )),
-                            None => ui.label(
-                                RichText::new(format!("DAA {}", format_number(u.block_daa_score)))
-                                    .weak(),
-                            ),
-                        };
+                        ui.label(account_title(a));
                     });
+                }
+                row.col(|ui| {
+                    transaction_id(ui, &u.outpoint.txid);
+                    ui.label(RichText::new(format!(":{}", u.outpoint.index)).weak());
+                });
+                // The account's own address: no label chip (it would name the account).
+                row.col(|ui| address_bare(ui, &u.address));
+                row.col(|ui| {
+                    ui.label(
+                        u.chain
+                            .map(|(c, i)| format!("{} {i}", c.label()))
+                            .unwrap_or_else(|| "—".into()),
+                    );
+                });
+                row.col(|ui| {
+                    ui.label(kas(u.amount));
+                });
+                if with_usd {
                     row.col(|ui| {
-                        let (text, color) = match u.state {
-                            UtxoState::Mature => ("mature", theme::OK),
-                            UtxoState::Pending => ("pending", theme::WARN),
-                            UtxoState::Stasis => ("stasis", theme::WARN),
-                            UtxoState::Spending => ("spending", theme::TEXT_DIM),
-                        };
-                        ui.label(RichText::new(text).color(color));
-                        if u.frozen {
-                            ui.label(RichText::new("❄").color(theme::ACCENT))
-                                .on_hover_text("Frozen: automatic selection skips it");
-                        }
-                        if u.is_coinbase {
-                            ui.label(RichText::new("cb").weak())
-                                .on_hover_text("A coinbase output (mined)");
-                        }
+                        ui.label(RichText::new(usd(app, u.amount).unwrap_or("—".into())).weak());
                     });
+                }
+                row.col(|ui| {
+                    match daa.map(|d| d.saturating_sub(u.block_daa_score)) {
+                        Some(c) => ui.label(age_text(c)).on_hover_text(format!(
+                            "{} confirmations (DAA score {})",
+                            format_number(c),
+                            format_number(u.block_daa_score)
+                        )),
+                        None => ui.label(
+                            RichText::new(format!("DAA {}", format_number(u.block_daa_score)))
+                                .weak(),
+                        ),
+                    };
+                });
+                row.col(|ui| {
+                    let (text, color) = match u.state {
+                        UtxoState::Mature => ("mature", theme::OK),
+                        UtxoState::Pending => ("pending", theme::WARN),
+                        UtxoState::Stasis => ("stasis", theme::WARN),
+                        UtxoState::Spending => ("spending", theme::TEXT_DIM),
+                    };
+                    ui.label(RichText::new(text).color(color));
+                    if u.frozen {
+                        ui.label(RichText::new("❄").color(theme::ACCENT))
+                            .on_hover_text("Frozen: automatic selection skips it");
+                    }
+                    if u.is_coinbase {
+                        ui.label(RichText::new("cb").weak())
+                            .on_hover_text("A coinbase output (mined)");
+                    }
+                });
+                if with_label {
                     row.col(|ui| {
                         if label_cell(ui, u.label.as_deref()) {
                             edit_label = Some((u.outpoint.to_string(), u.label.clone()));
                         }
                     });
-                    // A click anywhere else on the row toggles it too.
-                    if row.response().clicked() && on == before {
-                        on = !on;
-                    }
-                    if on != before {
-                        if on {
-                            selection.insert(u.outpoint.clone());
-                        } else {
-                            selection.remove(&u.outpoint);
-                        }
-                    }
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{} of {} UTXOs shown | {} in all",
-                        shown.len(),
-                        a.utxos.len(),
-                        kas_u(app, total)
-                    ))
-                    .weak(),
-                );
-                if !frozen.is_empty() {
-                    ui.label(
-                        RichText::new(format!(
-                            "| ❄ {} frozen, {}",
-                            frozen.len(),
-                            kas_u(app, frozen_total)
-                        ))
-                        .weak(),
-                    );
+                }
+                // A click anywhere else on the row toggles it too.
+                if row.response().clicked() && on == before {
+                    on = !on;
+                }
+                if on != before {
+                    toggles.push((a.id.clone(), u.outpoint.clone(), on));
                 }
             });
-            if let Some((key, text)) = edit_label {
-                self.open_dialog(Dialog::Label {
-                    kind: LabelKind::Output,
-                    key,
-                    text: text.unwrap_or_default(),
-                });
-            }
         });
-        if let Some(form) = go_send {
-            self.start_send(key, form);
+        for (account, outpoint, on) in toggles {
+            let sel = self
+                .selection
+                .entry((file.to_string(), account))
+                .or_default();
+            if on {
+                sel.insert(outpoint);
+            } else {
+                sel.remove(&outpoint);
+            }
+        }
+        if let Some((key, text)) = edit_label {
+            self.open_dialog(Dialog::Label {
+                kind: LabelKind::Output,
+                key,
+                text: text.unwrap_or_default(),
+            });
         }
     }
 
@@ -3424,30 +4017,7 @@ impl WalletTab {
         height: f32,
     ) {
         let page = self.ensure_history(app, cmd_tx, file, a);
-        let needs_passphrase = needs_passphrase(app, file, a);
-        let own: BTreeSet<&str> = a.addresses.iter().map(|x| x.address.as_str()).collect();
-        let needle = self.history_filter.trim().to_lowercase();
-        let hidden = page
-            .rows
-            .iter()
-            .filter(|r| hidden_by_default(r.kind))
-            .count();
-        let rows: Vec<&HistoryRow> = page
-            .rows
-            .iter()
-            .filter(|r| self.history_all || !hidden_by_default(r.kind))
-            .filter(|r| {
-                needle.is_empty()
-                    || r.txid.contains(&needle)
-                    || kind_text(r.kind).0.to_lowercase().contains(&needle)
-                    || r.label
-                        .as_ref()
-                        .is_some_and(|l| l.to_lowercase().contains(&needle))
-                    || r.addresses
-                        .iter()
-                        .any(|x| x.to_lowercase().contains(&needle))
-            })
-            .collect();
+        let h = self.history_rows(&[(a, &page)], false);
         card_with_header(
             ui,
             "History",
@@ -3489,185 +4059,19 @@ impl WalletTab {
                 }
             },
             |ui, this| {
-                if let Some(e) = &page.error {
-                    ui.label(RichText::new(e).color(theme::ERROR));
-                }
-                if rows.is_empty() {
-                    placeholder(
-                        ui,
-                        if page.loading {
-                            "Loading…"
-                        } else if page.total == 0 {
-                            "No transactions yet"
-                        } else {
-                            "No record matches the filter"
-                        },
-                    );
+                if !this.history_body(ui, app, file, &h, false, height) {
                     return;
                 }
-                let with_usd = price(app).is_some();
-                let daa = app.wallets.open.get(file).and_then(|w| w.daa_score);
-                let row_height = table_row_height(ui);
-                // Fixed columns (an `auto` column grows to its content after the
-                // remainder was sized, and the row outgrows the card): the address and
-                // the transaction id shorten to what their columns give them.
-                let mut table = page_table(ui, height)
-                    .column(Column::exact(150.0))
-                    .column(Column::exact(100.0))
-                    .column(Column::exact(110.0));
-                if with_usd {
-                    table = table.column(Column::exact(80.0));
-                }
-                let table = table
-                    .column(Column::exact(70.0))
-                    .column(Column::remainder().at_least(150.0).clip(true))
-                    .column(Column::exact(100.0))
-                    .column(Column::exact(60.0).clip(true))
-                    .column(Column::exact(28.0));
-                let mut titles = vec!["Time", "Kind", "Amount"];
-                if with_usd {
-                    titles.push("USD now");
-                }
-                titles.extend(["Fees", "Address", "Transaction", "Label", ""]);
-                table_header(table, &titles).body(|body| {
-                    body.rows(row_height, rows.len(), |mut row| {
-                        let r = rows[row.index()];
-                        row.col(|ui| {
-                            history_time(ui, r);
-                        });
-                        row.col(|ui| {
-                            history_kind(ui, r);
-                        });
-                        row.col(|ui| {
-                            ui.label(history_amount(r));
-                        });
-                        if with_usd {
-                            row.col(|ui| {
-                                ui.label(
-                                    RichText::new(usd(app, r.value).unwrap_or("—".into())).weak(),
-                                )
-                                .on_hover_text("At today's price, not the price at the time");
-                            });
-                        }
-                        row.col(|ui| {
-                            ui.label(r.fees.map(kas).unwrap_or_else(|| "—".into()));
-                        });
-                        row.col(|ui| {
-                            // Received at (incoming), or paid to (outgoing: the first
-                            // output that isn't this account's).
-                            let shown: Vec<&String> = if r.kind.is_incoming() {
-                                r.addresses.iter().collect()
-                            } else {
-                                r.addresses
-                                    .iter()
-                                    .filter(|x| !own.contains(x.as_str()))
-                                    .collect()
-                            };
-                            match shown.first() {
-                                Some(first) => {
-                                    address(ui, first);
-                                    if shown.len() > 1 {
-                                        ui.label(
-                                            RichText::new(format!("+{}", shown.len() - 1)).weak(),
-                                        )
-                                        .on_hover_text(
-                                            shown[1..]
-                                                .iter()
-                                                .map(|s| s.as_str())
-                                                .collect::<Vec<_>>()
-                                                .join("\n"),
-                                        );
-                                    }
-                                }
-                                None if !r.addresses.is_empty() => {
-                                    ui.label(RichText::new("this account").weak());
-                                }
-                                None => {
-                                    ui.label(RichText::new("—").weak());
-                                }
-                            }
-                        });
-                        row.col(|ui| transaction_id(ui, &r.txid));
-                        row.col(|ui| {
-                            if label_cell(ui, r.label.as_deref()) {
-                                this.open_dialog(Dialog::Label {
-                                    kind: LabelKind::Transaction,
-                                    key: r.txid.clone(),
-                                    text: r.label.clone().unwrap_or_default(),
-                                });
-                            }
-                        });
-                        row.col(|ui| {
-                            ui.menu_button("⋯", |ui| {
-                                // Offered on recent outgoing rows: the record's maturity
-                                // says nothing about whether the node accepted the
-                                // transaction (the mempool lookup in the dialog answers
-                                // that), but one older than the mempool keeps anything
-                                // is long settled.
-                                let outgoing = matches!(
-                                    r.kind,
-                                    HistoryKind::Outgoing | HistoryKind::TransferOut
-                                );
-                                let recent = r.pending
-                                    || daa.is_none_or(|d| {
-                                        d.saturating_sub(r.block_daa_score) < SPEED_UP_DAA
-                                    });
-                                let can = outgoing && recent && !a.watch_only;
-                                if ui
-                                    .add_enabled(can, Button::new("Speed up…"))
-                                    .on_hover_text(
-                                        "If it still waits in the mempool, replace it with one \
-                                         paying a higher fee",
-                                    )
-                                    .on_disabled_hover_text(if !outgoing {
-                                        "Only a transaction of yours can be sped up"
-                                    } else if a.watch_only {
-                                        "A watch-only account can't sign"
-                                    } else {
-                                        "Long accepted: nothing waits in the mempool"
-                                    })
-                                    .clicked()
-                                {
-                                    this.open_dialog(Dialog::SpeedUp {
-                                        account: a.id.clone(),
-                                        txid: r.txid.clone(),
-                                        rate: app
-                                            .wallets
-                                            .fee_rates
-                                            .map(|f| format!("{:.2}", f.priority.max(1.0) * 2.0))
-                                            .unwrap_or_else(|| "2".into()),
-                                        password: Pw::default(),
-                                        passphrase: Pw::default(),
-                                        needs_passphrase,
-                                        estimated: None,
-                                    });
-                                    ui.close();
-                                }
-                                if ui.button("Label…").clicked() {
-                                    this.open_dialog(Dialog::Label {
-                                        kind: LabelKind::Transaction,
-                                        key: r.txid.clone(),
-                                        text: r.label.clone().unwrap_or_default(),
-                                    });
-                                    ui.close();
-                                }
-                                if ui.button("Copy transaction id").clicked() {
-                                    ui.ctx().copy_text(r.txid.clone());
-                                    ui.close();
-                                }
-                            });
-                        });
-                    });
-                });
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("{} of {} records shown", rows.len(), page.total))
+                        RichText::new(format!("{} of {} records shown", h.rows.len(), page.total))
                             .weak(),
                     );
-                    if hidden > 0 && !this.history_all {
+                    if h.hidden > 0 && !this.history_all {
                         ui.label(
                             RichText::new(format!(
-                                "| {hidden} change and consolidation records hidden"
+                                "| {} change and consolidation records hidden",
+                                h.hidden
                             ))
                             .weak(),
                         );
@@ -3690,6 +4094,269 @@ impl WalletTab {
                 });
             },
         );
+    }
+
+    /// The rows a history table shows of the pages given, each with its account:
+    /// filtered by the view's text (the account's name too, across the wallet) and
+    /// "Show all records", merged newest first when there are several pages.
+    fn history_rows<'a>(
+        &self,
+        pages: &[(&'a AccountView, &'a HistoryPage)],
+        with_account: bool,
+    ) -> HistoryRows<'a> {
+        let needle = self.history_filter.trim().to_lowercase();
+        let mut h = HistoryRows::default();
+        for (a, page) in pages {
+            h.own.extend(a.addresses.iter().map(|x| x.address.as_str()));
+            h.total += page.total;
+            h.loading |= page.loading;
+            if let Some(e) = &page.error {
+                h.errors.push(e.clone());
+            }
+            h.hidden += page
+                .rows
+                .iter()
+                .filter(|r| hidden_by_default(r.kind))
+                .count();
+            let title = account_title(a).to_lowercase();
+            h.rows.extend(
+                page.rows
+                    .iter()
+                    .filter(|r| self.history_all || !hidden_by_default(r.kind))
+                    .filter(|r| {
+                        needle.is_empty()
+                            || r.txid.contains(&needle)
+                            || kind_text(r.kind).0.to_lowercase().contains(&needle)
+                            || (with_account && title.contains(&needle))
+                            || r.label
+                                .as_ref()
+                                .is_some_and(|l| l.to_lowercase().contains(&needle))
+                            || r.addresses
+                                .iter()
+                                .any(|x| x.to_lowercase().contains(&needle))
+                    })
+                    .map(|r| (*a, r)),
+            );
+        }
+        if pages.len() > 1 {
+            h.rows.sort_by(|x, y| {
+                y.1.time_ms
+                    .cmp(&x.1.time_ms)
+                    .then(y.1.block_daa_score.cmp(&x.1.block_daa_score))
+            });
+        }
+        h
+    }
+
+    /// The history table (or its empty state: returns whether rows were drawn), each
+    /// row with its account across the wallet (`with_account`, which leaves out the
+    /// label column to fit; the ⋯ menu still labels).
+    fn history_body(
+        &mut self,
+        ui: &mut Ui,
+        app: &App,
+        file: &str,
+        h: &HistoryRows<'_>,
+        with_account: bool,
+        height: f32,
+    ) -> bool {
+        for e in &h.errors {
+            ui.label(RichText::new(e).color(theme::ERROR));
+        }
+        if h.rows.is_empty() {
+            placeholder(
+                ui,
+                if h.loading {
+                    "Loading…"
+                } else if h.total == 0 {
+                    "No transactions yet"
+                } else {
+                    "No record matches the filter"
+                },
+            );
+            return false;
+        }
+        let with_usd = price(app).is_some();
+        let with_label = !with_account;
+        let daa = app.wallets.open.get(file).and_then(|w| w.daa_score);
+        let row_height = table_row_height(ui);
+        // Fixed columns (an `auto` column grows to its content after the remainder was
+        // sized, and the row outgrows the card): the address and the transaction id
+        // shorten to what their columns give them.
+        let mut table = page_table(ui, height).column(Column::exact(150.0));
+        if with_account {
+            table = table.column(Column::exact(110.0).clip(true));
+        }
+        let mut table = table
+            .column(Column::exact(100.0))
+            .column(Column::exact(110.0));
+        if with_usd {
+            table = table.column(Column::exact(80.0));
+        }
+        let mut table = table
+            .column(Column::exact(70.0))
+            .column(Column::remainder().at_least(150.0).clip(true))
+            .column(Column::exact(100.0));
+        if with_label {
+            table = table.column(Column::exact(60.0).clip(true));
+        }
+        let table = table.column(Column::exact(28.0));
+        let mut titles = vec!["Time"];
+        if with_account {
+            titles.push("Account");
+        }
+        titles.extend(["Kind", "Amount"]);
+        if with_usd {
+            titles.push("USD now");
+        }
+        titles.extend(["Fees", "Address", "Transaction"]);
+        if with_label {
+            titles.push("Label");
+        }
+        titles.push("");
+        table_header(table, &titles).body(|body| {
+            body.rows(row_height, h.rows.len(), |mut row| {
+                let (a, r) = h.rows[row.index()];
+                row.col(|ui| {
+                    history_time(ui, r);
+                });
+                if with_account {
+                    row.col(|ui| {
+                        ui.label(account_title(a));
+                    });
+                }
+                row.col(|ui| {
+                    history_kind(ui, r);
+                });
+                row.col(|ui| {
+                    ui.label(history_amount(r));
+                });
+                if with_usd {
+                    row.col(|ui| {
+                        ui.label(RichText::new(usd(app, r.value).unwrap_or("—".into())).weak())
+                            .on_hover_text("At today's price, not the price at the time");
+                    });
+                }
+                row.col(|ui| {
+                    ui.label(r.fees.map(kas).unwrap_or_else(|| "—".into()));
+                });
+                row.col(|ui| {
+                    // Received at (incoming), or paid to (outgoing: the first output
+                    // that isn't one of the accounts' shown).
+                    let shown: Vec<&String> = if r.kind.is_incoming() {
+                        r.addresses.iter().collect()
+                    } else {
+                        r.addresses
+                            .iter()
+                            .filter(|x| !h.own.contains(x.as_str()))
+                            .collect()
+                    };
+                    match shown.first() {
+                        Some(first) => {
+                            // One of the accounts' own: no label chip (it would name
+                            // the account the row already does).
+                            if h.own.contains(first.as_str()) {
+                                address_bare(ui, first);
+                            } else {
+                                address(ui, first);
+                            }
+                            if shown.len() > 1 {
+                                ui.label(RichText::new(format!("+{}", shown.len() - 1)).weak())
+                                    .on_hover_text(
+                                        shown[1..]
+                                            .iter()
+                                            .map(|s| s.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join("\n"),
+                                    );
+                            }
+                        }
+                        None if !r.addresses.is_empty() => {
+                            ui.label(
+                                RichText::new(if with_account {
+                                    "this wallet"
+                                } else {
+                                    "this account"
+                                })
+                                .weak(),
+                            );
+                        }
+                        None => {
+                            ui.label(RichText::new("—").weak());
+                        }
+                    }
+                });
+                row.col(|ui| transaction_id(ui, &r.txid));
+                if with_label {
+                    row.col(|ui| {
+                        if label_cell(ui, r.label.as_deref()) {
+                            self.open_dialog(Dialog::Label {
+                                kind: LabelKind::Transaction,
+                                key: r.txid.clone(),
+                                text: r.label.clone().unwrap_or_default(),
+                            });
+                        }
+                    });
+                }
+                row.col(|ui| {
+                    ui.menu_button("⋯", |ui| {
+                        // Offered on recent outgoing rows: the record's maturity says
+                        // nothing about whether the node accepted the transaction (the
+                        // mempool lookup in the dialog answers that), but one older than
+                        // the mempool keeps anything is long settled.
+                        let outgoing =
+                            matches!(r.kind, HistoryKind::Outgoing | HistoryKind::TransferOut);
+                        let recent = r.pending
+                            || daa
+                                .is_none_or(|d| d.saturating_sub(r.block_daa_score) < SPEED_UP_DAA);
+                        let can = outgoing && recent && !a.watch_only;
+                        if ui
+                            .add_enabled(can, Button::new("Speed up…"))
+                            .on_hover_text(
+                                "If it still waits in the mempool, replace it with one paying \
+                                 a higher fee",
+                            )
+                            .on_disabled_hover_text(if !outgoing {
+                                "Only a transaction of yours can be sped up"
+                            } else if a.watch_only {
+                                "A watch-only account can't sign"
+                            } else {
+                                "Long accepted: nothing waits in the mempool"
+                            })
+                            .clicked()
+                        {
+                            self.open_dialog(Dialog::SpeedUp {
+                                account: a.id.clone(),
+                                txid: r.txid.clone(),
+                                rate: app
+                                    .wallets
+                                    .fee_rates
+                                    .map(|f| format!("{:.2}", f.priority.max(1.0) * 2.0))
+                                    .unwrap_or_else(|| "2".into()),
+                                password: Pw::default(),
+                                passphrase: Pw::default(),
+                                needs_passphrase: needs_passphrase(app, file, a),
+                                estimated: None,
+                            });
+                            ui.close();
+                        }
+                        if ui.button("Label…").clicked() {
+                            self.open_dialog(Dialog::Label {
+                                kind: LabelKind::Transaction,
+                                key: r.txid.clone(),
+                                text: r.label.clone().unwrap_or_default(),
+                            });
+                            ui.close();
+                        }
+                        if ui.button("Copy transaction id").clicked() {
+                            ui.ctx().copy_text(r.txid.clone());
+                            ui.close();
+                        }
+                    });
+                });
+            });
+        });
+        true
     }
 
     /// Sign a message with one of the account's addresses, or check a signature.
@@ -5748,17 +6415,15 @@ fn label_cell(ui: &mut Ui, label: Option<&str>) -> bool {
 
 /// The UTXOs the list shows: filtered by text and state, in the chosen order.
 fn shown_utxos<'a>(
-    a: &'a AccountView,
+    rows: impl Iterator<Item = (&'a AccountView, &'a UtxoRow)>,
     filter: &str,
     state: Option<UtxoState>,
     sort: UtxoSort,
-) -> Vec<&'a UtxoRow> {
+) -> Vec<(&'a AccountView, &'a UtxoRow)> {
     let needle = filter.trim().to_lowercase();
-    let mut rows: Vec<&UtxoRow> = a
-        .utxos
-        .iter()
-        .filter(|u| state.is_none_or(|s| u.state == s))
-        .filter(|u| {
+    let mut rows: Vec<(&AccountView, &UtxoRow)> = rows
+        .filter(|(_, u)| state.is_none_or(|s| u.state == s))
+        .filter(|(_, u)| {
             needle.is_empty()
                 || u.address.to_lowercase().contains(&needle)
                 || u.outpoint.to_string().contains(&needle)
@@ -5768,12 +6433,41 @@ fn shown_utxos<'a>(
         })
         .collect();
     match sort {
-        UtxoSort::Newest => rows.sort_by_key(|x| std::cmp::Reverse(x.block_daa_score)),
-        UtxoSort::Oldest => rows.sort_by_key(|x| x.block_daa_score),
-        UtxoSort::Largest => rows.sort_by_key(|x| std::cmp::Reverse(x.amount)),
-        UtxoSort::Smallest => rows.sort_by_key(|x| x.amount),
+        UtxoSort::Newest => rows.sort_by_key(|(_, x)| std::cmp::Reverse(x.block_daa_score)),
+        UtxoSort::Oldest => rows.sort_by_key(|(_, x)| x.block_daa_score),
+        UtxoSort::Largest => rows.sort_by_key(|(_, x)| std::cmp::Reverse(x.amount)),
+        UtxoSort::Smallest => rows.sort_by_key(|(_, x)| x.amount),
     }
     rows
+}
+
+/// The line under a UTXO table: what is shown of the accounts' UTXOs, their total and
+/// the frozen share.
+fn utxo_footer(ui: &mut Ui, app: &App, shown: usize, accounts: &[&AccountView]) {
+    let all: Vec<&UtxoRow> = accounts.iter().flat_map(|a| a.utxos.iter()).collect();
+    let total: u64 = all.iter().map(|u| u.amount).sum();
+    let frozen: Vec<&&UtxoRow> = all.iter().filter(|u| u.frozen).collect();
+    let frozen_total: u64 = frozen.iter().map(|u| u.amount).sum();
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "{shown} of {} UTXOs shown | {} in all",
+                all.len(),
+                kas_u(app, total)
+            ))
+            .weak(),
+        );
+        if !frozen.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "| ❄ {} frozen, {}",
+                    frozen.len(),
+                    kas_u(app, frozen_total)
+                ))
+                .weak(),
+            );
+        }
+    });
 }
 
 /// A UTXO's age from its confirmations (DAA score steps, ten a second): seconds under

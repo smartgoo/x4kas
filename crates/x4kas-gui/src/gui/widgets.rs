@@ -1376,6 +1376,10 @@ fn arc(path: &mut Vec<egui::Pos2>, center: egui::Pos2, radius: f32, from: f32, t
 /// [`table_row_height`] tall.
 pub fn page_table(ui: &mut Ui, max_height: f32) -> TableBuilder<'_> {
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+    // A selectable label is an interactive widget over the row: while the pointer is on
+    // its text the row wouldn't count as hovered and would lose its highlight. Ids and
+    // addresses have their copy icons, so the cells' text needn't be selectable.
+    ui.style_mut().interaction.selectable_labels = false;
     let max_height = whole_rows(ui, max_height, table_row_height(ui));
     TableBuilder::new(ui)
         .striped(true)

@@ -147,7 +147,10 @@ impl TerminalPane {
             BackendSettings {
                 shell,
                 args,
-                working_directory: dirs::home_dir(),
+                // The data directory, where the CLI's files are; home until it exists.
+                working_directory: Some(x4kas_core::config::data_dir())
+                    .filter(|dir| dir.is_dir())
+                    .or_else(dirs::home_dir),
             },
         ) {
             Ok(backend) => {

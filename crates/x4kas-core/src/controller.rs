@@ -144,6 +144,8 @@ pub enum UiCommand {
         min: Option<LogLevel>,
     },
     LogSearchCancel,
+    /// A wallet request: run in a task of its own, the outcome in `app.wallets`.
+    Wallet(Box<crate::wallet::WalletCommand>),
     /// Tear everything down; the sender is notified once state has been saved.
     Shutdown(oneshot::Sender<()>),
 }
@@ -176,6 +178,7 @@ impl UiCommand {
             UiCommand::LogFileFind { .. } => "LogFileFind",
             UiCommand::LogSearch { .. } => "LogSearch",
             UiCommand::LogSearchCancel => "LogSearchCancel",
+            UiCommand::Wallet(_) => "Wallet",
             UiCommand::Shutdown(_) => "Shutdown",
         }
     }
@@ -259,10 +262,19 @@ struct Controller {
     alerts_saved_rev: u64,
     /// `ControllerArgs::app_tasks`.
     app_tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// The open wallets. They outlive connection switches (rebound to the new node).
+    wallets: Arc<crate::wallet::WalletRegistry>,
+    wallet_estimates: Arc<crate::wallet::EstimateGenerations>,
+    /// Wallet requests in progress: not aborted by a switch (one may be writing a wallet
+    /// file), awaited on shutdown.
+    wallet_tasks: tokio::task::JoinSet<()>,
 }
 
 /// How a failed save of the alert history starts, so a later save clears it.
 const SAVE_ERROR: &str = "Couldn't save the alert history";
+
+/// How long shutdown waits for wallet requests in progress.
+const WALLET_PATIENCE: Duration = Duration::from_secs(10);
 
 /// How often the alert history is written when it changed.
 const ALERTS_SAVE_EVERY: Duration = Duration::from_secs(2);
@@ -274,7 +286,25 @@ pub fn spawn(
     args: ControllerArgs,
 ) -> CommandSender {
     let (tx, rx) = mpsc::unbounded_channel();
+    let wallet_network = match &args.remote {
+        Some(target) => target.network.clone(),
+        None => {
+            crate::config::ConnectionSettings::load()
+                .unwrap_or_default()
+                .network
+        }
+    };
+    let mut app_tasks = args.app_tasks;
+    let wallets = crate::wallet::WalletRegistry::new(app.clone(), wallet_network);
+    // Auto-lock runs here, not in the GUI's frames: a minimized window draws none. It
+    // closes the wallets through the registry itself, not the command channel: a
+    // controller held up (a save waiting on a lock another process holds, a slow
+    // request) must never keep a wallet open past its lock time.
+    app_tasks.push(rt.spawn(auto_lock(app.clone(), wallets.clone())));
     let controller = Controller {
+        wallets,
+        wallet_estimates: Default::default(),
+        wallet_tasks: tokio::task::JoinSet::new(),
         app,
         refresh_interval_ms: args.refresh_interval_ms,
         backfill: args.backfill,
@@ -289,10 +319,56 @@ pub fn spawn(
         log_tasks: tokio::task::JoinSet::new(),
         log_cancel: LogCancel::default(),
         log_find_generation: 0,
-        app_tasks: args.app_tasks,
+        app_tasks,
     };
     rt.spawn(controller.run(rx));
     tx
+}
+
+/// Lock (close) the open wallets after the idle period the wallet settings set, or when
+/// the machine wakes from sleep. Input is what the GUI counts in
+/// `WalletsState::input_seq`; a lock bumps `lock_seq` for the GUI to drop its secrets.
+async fn auto_lock(app: Arc<RwLock<App>>, wallets: Arc<crate::wallet::WalletRegistry>) {
+    use crate::wallet::{AutoLock, NoticeLevel, WalletNotice, clocks};
+    let (awake, total) = clocks();
+    let mut clock = AutoLock::new(awake, total);
+    let mut seen_input = app.read().await.wallets.input_seq;
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let (awake, total) = clocks();
+        let mut a = app.write().await;
+        let input = a.wallets.input_seq != seen_input;
+        seen_input = a.wallets.input_seq;
+        let Some(reason) = clock.tick(awake, total, input, &a.wallets.settings) else {
+            continue;
+        };
+        // Shown phrases go, wallets open or not (a create wizard may be showing new
+        // words); the GUI drops typed passwords on `lock_seq`.
+        a.wallets.lock_seq += 1;
+        a.wallets.revealed = None;
+        a.wallets.generated_mnemonic = None;
+        let open: Vec<String> = a.wallets.open.keys().cloned().collect();
+        if !open.is_empty() {
+            tracing::info!("{}", reason.text());
+            a.wallets
+                .push_notice(WalletNotice::new(NoticeLevel::Activity, reason.text()));
+        }
+        a.mark_dirty();
+        drop(a);
+        // Each in a task of its own, not aborted with this one: a close cut short at
+        // shutdown would leave the wallet half closed (shutdown then closes the rest).
+        // A close waits for a send in progress (`quiesce`), never for the controller.
+        for file in open {
+            let wallets = wallets.clone();
+            tokio::spawn(async move {
+                if let Err(e) = wallets.close(&file).await {
+                    tracing::warn!(file, "auto-lock closing the wallet: {e:#}");
+                }
+            });
+        }
+    }
 }
 
 impl Controller {
@@ -351,8 +427,21 @@ impl Controller {
             }
         };
         self.load_alerts(&network).await;
+        {
+            let (settings, warning) = crate::wallet::WalletSettings::load();
+            if let Some(w) = &warning {
+                tracing::warn!("{w}");
+            }
+            let mut app = self.app.write().await;
+            app.wallets.settings = settings;
+            app.wallets.settings_error = warning;
+        }
+        self.wallets.refresh_files().await;
         // Connect on startup if `--url` was given; otherwise wait for the user to pick.
         self.connect_remote().await;
+        if let Some(target) = self.remote.clone() {
+            self.wallets.set_target(Some(target)).await;
+        }
 
         let mut save_alerts = tokio::time::interval(ALERTS_SAVE_EVERY);
         save_alerts.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -397,11 +486,13 @@ impl Controller {
                     self.log_search(files, text, min).await
                 }
                 UiCommand::LogSearchCancel => self.log_cancel.search.store(true, Ordering::Relaxed),
+                UiCommand::Wallet(cmd) => self.wallet_command(*cmd),
                 UiCommand::Shutdown(done) => {
                     tracing::info!("shutting down");
                     let started = Instant::now();
                     self.stop_app_tasks().await;
                     self.stop_log_tasks().await;
+                    self.stop_wallets().await;
                     self.stop_all().await;
                     self.save_alerts().await;
                     tracing::info!(ms = started.elapsed().as_millis() as u64, "shut down");
@@ -414,8 +505,49 @@ impl Controller {
         tracing::info!("frontend gone: stopping");
         self.stop_app_tasks().await;
         self.stop_log_tasks().await;
+        self.stop_wallets().await;
         self.stop_all().await;
         self.save_alerts().await;
+    }
+
+    /// Run a wallet request in a task of its own.
+    fn wallet_command(&mut self, cmd: crate::wallet::WalletCommand) {
+        tracing::debug!(command = cmd.kind(), "wallet command");
+        while self.wallet_tasks.try_join_next().is_some() {}
+        let cleanup = cmd.panic_cleanup();
+        let app = self.app.clone();
+        let run = crate::wallet::commands::run(
+            self.wallets.clone(),
+            self.app.clone(),
+            self.wallet_estimates.clone(),
+            cmd,
+        );
+        self.wallet_tasks.spawn(async move {
+            use futures::FutureExt;
+            // A panic (in the SDK, say) must not leave the request looking in progress.
+            if std::panic::AssertUnwindSafe(run)
+                .catch_unwind()
+                .await
+                .is_err()
+            {
+                tracing::error!(command = cleanup.kind(), "wallet request panicked");
+                let mut a = app.write().await;
+                cleanup.apply(&mut a.wallets);
+                a.mark_dirty();
+            }
+        });
+    }
+
+    /// Let the wallet requests in progress finish (a send, a file being written), up to a
+    /// limit, then close every wallet.
+    async fn stop_wallets(&mut self) {
+        let wait = async { while self.wallet_tasks.join_next().await.is_some() {} };
+        if tokio::time::timeout(WALLET_PATIENCE, wait).await.is_err() {
+            tracing::warn!("wallet requests still running at shutdown: aborted");
+            self.wallet_tasks.abort_all();
+            while self.wallet_tasks.join_next().await.is_some() {}
+        }
+        self.wallets.close_all().await;
     }
 
     /// Abort the tasks that live as long as the app and wait for them to end.
@@ -507,14 +639,16 @@ impl Controller {
             "switching connection"
         );
         self.stop_all().await;
-        self.remote = Some(target);
+        self.remote = Some(target.clone());
         self.connect_remote().await;
+        self.wallets.set_target(Some(target)).await;
     }
 
     async fn disconnect(&mut self) {
         tracing::info!("disconnecting");
         self.stop_all().await;
         self.remote = None;
+        self.wallets.set_target(None).await;
     }
 
     /// Connect to `self.remote`. The chain stream (analytics and the address index)
@@ -602,6 +736,7 @@ impl Controller {
             Err(e) => return self.chain_failed(e).await,
         };
         self.index = Some(store.clone());
+        self.wallets.set_index(Some(&store));
         // Watched saved queries re-run as the index moves.
         crate::query::watch::start_query_watch(store, self.app.clone(), &mut self.polling);
 
@@ -636,6 +771,7 @@ impl Controller {
         self.polling.stop_chain().await;
         self.stop_query().await;
         self.index = None;
+        self.wallets.set_index(None);
         {
             let mut app = self.app.write().await;
             app.clear_chain_data();
@@ -668,6 +804,7 @@ impl Controller {
         self.polling.abort_all();
         self.stop_query().await;
         self.index = None;
+        self.wallets.set_index(None);
         // The writer finishes its batch and releases the store before we go on, so a
         // reconnect can reopen it.
         self.polling.stop_index().await;
@@ -1185,13 +1322,25 @@ impl Controller {
     }
 
     async fn set_label(&mut self, address: String, name: Option<String>) {
+        // Off the controller's thread: the save waits (up to `config::LOCK_WAIT`) for a
+        // lock another process may hold.
+        let saved = tokio::task::spawn_blocking(move || {
+            crate::labels::UserLabels::update_file(&address, name.as_deref())
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow!("{e}")));
         let mut app = self.app.write().await;
-        let mut book = (*app.labels).clone();
-        if let Err(e) = book.set_user(&address, name.as_deref()) {
-            tracing::warn!("couldn't save the labels: {e:#}");
-            app.watch.status.last_error = Some(format!("save labels: {e}"));
+        match saved {
+            Ok(user) => {
+                let mut book = (*app.labels).clone();
+                book.set_user_labels(user);
+                app.labels = Arc::new(book);
+            }
+            Err(e) => {
+                tracing::warn!("couldn't save the labels: {e:#}");
+                app.watch.status.last_error = Some(format!("save labels: {e}"));
+            }
         }
-        app.labels = Arc::new(book);
         app.mark_dirty();
     }
 
@@ -1199,7 +1348,12 @@ impl Controller {
         // Applied to the file as it is, keeping what the CLI changed since launch. The
         // app takes only its own edit: the CLI's changes apply from the next launch, as
         // it says, so a shorter retention set there never deletes data unasked.
-        let saved = crate::config::IndexSettings::update_file(&[edit]);
+        // Off the controller's thread: the save waits (up to `config::LOCK_WAIT`) for a
+        // lock another process may hold.
+        let saved =
+            tokio::task::spawn_blocking(move || crate::config::IndexSettings::update_file(&[edit]))
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
         tracing::info!(edit = ?edit, "index settings changed");
         let mut app = self.app.write().await;
         app.index_settings.apply(edit);
@@ -1222,7 +1376,13 @@ impl Controller {
         tracing::info!(edit = ?edit, "log settings changed");
         // Applied to the file as it is, keeping what the CLI changed since launch; the
         // app takes only its own edit, as for the index settings.
-        let saved = LogSettings::update_file(std::slice::from_ref(&edit));
+        // Off the controller's thread, as the index settings' save.
+        let file_edit = edit.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            LogSettings::update_file(std::slice::from_ref(&file_edit))
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
         let mut app = self.app.write().await;
         app.logs.settings.apply(edit);
         let mut error = match saved {

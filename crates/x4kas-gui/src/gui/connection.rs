@@ -70,6 +70,12 @@ impl ConnectionWindow {
         ui.add_space(2.0);
         ui.separator();
 
+        kv_grid(ui, "connection_network", |ui| {
+            field_label(ui, "Network");
+            network_combo(ui, &mut self.form);
+            ui.end_row();
+        });
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             for (kind, label) in KINDS {
                 ui.selectable_value(&mut self.form.kind, kind, label);
@@ -94,23 +100,23 @@ impl ConnectionWindow {
                     // Enter connects, like a form.
                     submit = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.end_row();
-                    field_label(ui, "Network");
-                    network_combo(ui, &mut self.form.network);
-                    ui.end_row();
                 });
                 // Only once something is typed: an empty field isn't a mistake yet.
                 if let Some(problem) = url_problem.as_deref()
                     && !self.form.url.trim().is_empty()
                 {
                     ui.label(RichText::new(problem).color(theme::ERROR));
+                } else if config::unencrypted_remote(&self.form.url) {
+                    ui.label(
+                        RichText::new(
+                            "⚠ ws:// to another machine isn't encrypted: anyone on the way sees \
+                             what the app asks and can answer in the node's place. Prefer wss://.",
+                        )
+                        .color(theme::WARN),
+                    );
                 }
             }
             ConnectionKind::Resolver => {
-                kv_grid(ui, "connection_resolver", |ui| {
-                    field_label(ui, "Network");
-                    network_combo(ui, &mut self.form.network);
-                    ui.end_row();
-                });
                 placeholder(
                     ui,
                     "Connects to a public node chosen by the Kaspa resolver. \
@@ -201,12 +207,17 @@ fn current(ui: &mut Ui, app: &App) {
     }
 }
 
-fn network_combo(ui: &mut Ui, network: &mut String) {
+/// Picking a network brings back the connection last used on it (its kind and URL).
+fn network_combo(ui: &mut Ui, form: &mut ConnectionSettings) {
+    let mut network = form.network.clone();
     ComboBox::from_id_salt("connection_network")
         .selected_text(network.as_str())
         .show_ui(ui, |ui| {
             for n in config::valid_networks() {
-                ui.selectable_value(network, n.to_string(), *n);
+                ui.selectable_value(&mut network, n.to_string(), *n);
             }
-        });
+        })
+        .response
+        .on_hover_text("Each network remembers its own connection");
+    form.switch_network(&network);
 }

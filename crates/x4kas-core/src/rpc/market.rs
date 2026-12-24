@@ -54,6 +54,17 @@ pub fn start_market_polling(app_state: Arc<RwLock<App>>, interval: Duration) {
     });
 }
 
+/// The KAS price in USD now, from CoinGecko (for the CLI, which doesn't poll).
+pub async fn fetch_price_usd() -> anyhow::Result<f64> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent("x4kas")
+        .build()?;
+    let price = fetch_market_data(&client).await?.price_usd;
+    anyhow::ensure!(price > 0.0, "CoinGecko returned no price");
+    Ok(price)
+}
+
 async fn fetch_market_data(client: &reqwest::Client) -> Result<MarketData, reqwest::Error> {
     let resp: CoinGeckoResponse = client.get(COINGECKO_URL).send().await?.json().await?;
     let kaspa = resp.kaspa.unwrap_or_default();

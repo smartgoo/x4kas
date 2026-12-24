@@ -86,10 +86,11 @@ impl AlertHistory {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&HistoryFile::from(self))?)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        crate::config::replace_file(
+            path,
+            &path.with_extension("json.tmp"),
+            &serde_json::to_vec(&HistoryFile::from(self))?,
+        )
     }
 
     /// The events `app` holds now, and what its watched queries know (of the queries

@@ -5,7 +5,7 @@
 //! opt-in data the address index keeps (full payloads, redeem scripts), how long it
 //! keeps data (shortening it asks first) and the width of its time slabs (applied by a
 //! Resync). Reset: wipe
-//! everything the app keeps under `~/.x4kas` (but exports and logs) and relaunch it; the GUI
+//! everything the app keeps under `~/.x4kas` (but wallets, exports and logs) and relaunch it; the GUI
 //! closes through its usual shutdown first (`SettingsPage::reset_requested`), and
 //! `main` deletes and relaunches once the window and runtime are gone.
 
@@ -16,7 +16,7 @@ use super::theme;
 use super::widgets::{
     CARD_GAP, address_bare, card, card_with_header, copy_value, danger_button, edit_label_cell,
     kv_grid, kv_with, label_cell, modal_window, or_dash, placeholder, primary_button,
-    request_label, section_title,
+    request_label, section_title, table_rows, whole_rows,
 };
 use x4kas_core::app::{App, ChainPhase};
 use x4kas_core::config::{
@@ -45,17 +45,25 @@ enum Section {
     AddressLabels,
     Index,
     Logs,
+    Wallets,
     Reset,
 }
 
 impl Section {
-    const ALL: [Self; 4] = [Self::AddressLabels, Self::Index, Self::Logs, Self::Reset];
+    const ALL: [Self; 5] = [
+        Self::AddressLabels,
+        Self::Index,
+        Self::Logs,
+        Self::Wallets,
+        Self::Reset,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Section::AddressLabels => "Address Labels",
             Section::Index => "DAG Index",
             Section::Logs => "Logs",
+            Section::Wallets => "Wallets",
             Section::Reset => "Reset",
         }
     }
@@ -154,6 +162,7 @@ impl SettingsPage {
                     Section::AddressLabels => self.address_labels(ui, app, cmd_tx),
                     Section::Index => index(ui, app, cmd_tx, &mut self.confirm_retention),
                     Section::Logs => self.logs(ui, app, cmd_tx),
+                    Section::Wallets => wallets(ui, app, cmd_tx),
                     Section::Reset => self.reset(ui, app, cmd_tx),
                 });
             });
@@ -299,7 +308,7 @@ impl SettingsPage {
                 ui.label(format!("  • {item}"));
             }
             ui.add_space(4.0);
-            ui.label(RichText::new("Exported files and logs are kept.").weak());
+            ui.label(RichText::new("Wallets, exported files and logs are kept.").weak());
             ui.add_space(8.0);
             if ui
                 .add(danger_button("Reset and restart"))
@@ -327,7 +336,7 @@ impl SettingsPage {
         let open = modal_window(ctx, window, close, |ui| {
             ui.label(
                 "All settings, watchlists, labels, saved queries and the index are deleted \
-                 and the app restarts. Exported files and logs are kept.",
+                 and the app restarts. Wallets, exported files and logs are kept.",
             );
             ui.add_space(4.0);
             ui.label(RichText::new("This can't be undone.").color(theme::ERROR));
@@ -393,7 +402,10 @@ impl SettingsPage {
         ui.horizontal(|ui| {
             ui.add(
                 TextEdit::singleline(&mut self.new_address)
-                    .hint_text("kaspa:… address")
+                    .hint_text(format!(
+                        "{}… address",
+                        x4kas_core::format::address_prefix(&app.network_name())
+                    ))
                     .desired_width(ui.available_width() - 330.0),
             );
             let name = ui.add(
@@ -446,10 +458,26 @@ impl SettingsPage {
         ui.add_space(4.0);
 
         let filter = self.filter.trim().to_lowercase();
+        // The public lists name mainnet addresses: on another network only the labels
+        // of its own addresses apply.
+        let network = app.network_name();
+        let prefix = x4kas_core::format::address_prefix(&network);
+        let (mut other_networks, mut shown) = (0usize, 0usize);
         let rows: Vec<LabelRow> = app
             .labels
             .all()
             .into_iter()
+            // Open wallets' addresses are labelled in the Wallet tab.
+            .filter(|(_, label)| label.source != LabelSource::Wallet)
+            .filter(|(address, _)| {
+                let ours = address.starts_with(prefix);
+                if ours {
+                    shown += 1;
+                } else {
+                    other_networks += 1;
+                }
+                ours
+            })
             .map(|(address, label)| LabelRow {
                 address: address.to_string(),
                 name: label.name.clone(),
@@ -463,6 +491,16 @@ impl SettingsPage {
                     || r.source.to_lowercase().contains(&filter)
             })
             .collect();
+        if other_networks > 0 {
+            ui.label(
+                RichText::new(format!(
+                    "{} labels of other networks' addresses aren't listed on {network}.",
+                    format_number(other_networks as u64)
+                ))
+                .weak(),
+            );
+        }
+        let _ = shown;
         if rows.is_empty() {
             placeholder(
                 ui,
@@ -510,9 +548,10 @@ fn labels_table(ui: &mut Ui, rows: &[LabelRow], confirm_delete: &mut Option<(Str
         // Room for the clickable cells, as in `wide_table`.
         let row_height =
             ui.spacing().interact_size.y + 2.0 * ui.visuals().widgets.hovered.expansion;
+        let height = whole_rows(ui, TABLE_HEIGHT, row_height);
         TableBuilder::new(ui)
             .striped(true)
-            .max_scroll_height(TABLE_HEIGHT)
+            .max_scroll_height(height)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(Column::auto().at_least(120.0).clip(true))
             .column(Column::remainder().at_least(200.0).clip(true))
@@ -525,7 +564,7 @@ fn labels_table(ui: &mut Ui, rows: &[LabelRow], confirm_delete: &mut Option<(Str
                 h.col(|_| {});
             })
             .body(|body| {
-                body.rows(row_height, rows.len(), |mut row| {
+                table_rows(body, row_height, rows.len(), |row| {
                     let r = &rows[row.index()];
                     row.col(|ui| label_cell(ui, &r.address));
                     row.col(|ui| address_bare(ui, &r.address));
@@ -1000,4 +1039,57 @@ fn format_text(format: LogFormat) -> &'static str {
         LogFormat::Text => "Text (default)",
         LogFormat::Json => "JSON lines",
     }
+}
+
+/// The Wallets section: when open wallets lock by themselves.
+fn wallets(ui: &mut Ui, app: &mut App, cmd_tx: &CommandSender) {
+    use x4kas_core::wallet::{AUTO_LOCK_CHOICES, WalletCommand, WalletSettings};
+    if let Some(err) = &app.wallets.settings_error {
+        ui.label(RichText::new(err).color(theme::ERROR));
+        ui.add_space(CARD_GAP);
+    }
+    card(ui, "Auto-lock", |ui| {
+        ui.label(
+            RichText::new(
+                "A locked wallet is closed: its balances, addresses and keys leave the screen \
+                 until it is opened again with its password.",
+            )
+            .weak(),
+        );
+        ui.add_space(6.0);
+        let mut settings = app.wallets.settings;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Lock open wallets:").color(theme::LABEL));
+            egui::ComboBox::from_id_salt("wallet_auto_lock")
+                .selected_text(WalletSettings::auto_lock_label(settings.auto_lock_minutes))
+                .show_ui(ui, |ui| {
+                    let mut choices = AUTO_LOCK_CHOICES.to_vec();
+                    if !choices.contains(&settings.auto_lock_minutes) {
+                        choices.push(settings.auto_lock_minutes);
+                        choices.sort_unstable();
+                    }
+                    for m in choices {
+                        ui.selectable_value(
+                            &mut settings.auto_lock_minutes,
+                            m,
+                            WalletSettings::auto_lock_label(m),
+                        );
+                    }
+                });
+            ui.label(RichText::new("without keyboard or mouse input").weak());
+        });
+        ui.checkbox(
+            &mut settings.lock_on_sleep,
+            "Lock them when the computer wakes from sleep",
+        );
+        if settings != app.wallets.settings {
+            // Shown at once; the controller saves it.
+            app.wallets.settings = settings;
+            let _ = cmd_tx.send(UiCommand::Wallet(Box::new(WalletCommand::Settings(
+                settings,
+            ))));
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new(format!("Saved in {}", WalletSettings::path().display())).weak());
+    });
 }

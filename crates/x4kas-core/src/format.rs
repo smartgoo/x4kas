@@ -55,6 +55,30 @@ pub fn format_usd(value: f64) -> String {
     format!("${value:.2}{suffix}")
 }
 
+/// Dollars to the cent with thousands separators (`$1,234.56`), for wallet amounts;
+/// a positive value under a cent shows as `<$0.01`.
+pub fn format_usd_exact(value: f64) -> String {
+    if value > 0.0 && value < 0.005 {
+        return "<$0.01".into();
+    }
+    let cents = (value.abs() * 100.0).round() as u64;
+    let sign = if value < 0.0 && cents > 0 { "-" } else { "" };
+    format!("{sign}${}.{:02}", format_number(cents / 100), cents % 100)
+}
+
+/// What `sompi` is worth at `price_usd` per KAS.
+pub fn sompi_to_usd(sompi: u64, price_usd: f64) -> f64 {
+    sompi as f64 / 100_000_000.0 * price_usd
+}
+
+/// The sompi a dollar amount buys at `price_usd` per KAS (`None` without a price or
+/// for a non-positive amount).
+pub fn usd_to_sompi(usd: f64, price_usd: f64) -> Option<u64> {
+    (price_usd > 0.0 && usd > 0.0 && usd.is_finite())
+        .then(|| (usd / price_usd * 100_000_000.0).round() as u64)
+        .filter(|s| *s > 0)
+}
+
 /// Sompi as KAS with a fixed number of decimals and thousands separators,
 /// e.g. `format_kas(1_234_567_800_000.0, 3)` → `"12,345.678"`.
 pub fn format_kas(sompi: f64, decimals: usize) -> String {
@@ -259,10 +283,42 @@ pub fn format_duration_ms(ms: u64) -> String {
     out
 }
 
+/// A decimal as typed with its digit grouping removed: `_` anywhere, and a comma only
+/// as a thousands separator, between groups of three digits before the point
+/// (`1,000.5`). `None` for any other comma: `0,5` is a decimal comma, which read as a
+/// separator would mean 5.
+pub fn strip_digit_grouping(s: &str) -> Option<String> {
+    let s = s.trim().replace('_', "");
+    if !s.contains(',') {
+        return Some(s);
+    }
+    let unsigned = s.trim_start_matches(['-', '+']);
+    let (int, frac) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let mut groups = int.split(',');
+    let first = groups.next()?;
+    let well_formed =
+        !frac.contains(',') && (1..=3).contains(&first.len()) && groups.all(|g| g.len() == 3);
+    well_formed.then(|| s.replace(',', ""))
+}
+
+/// A dollar amount as typed (`12.50`, `$1,000`): positive and finite, digits and one
+/// point only (no exponent, no decimal comma).
+pub fn parse_usd(s: &str) -> Option<f64> {
+    let s = strip_digit_grouping(s.trim().trim_start_matches('$'))?;
+    if s.is_empty()
+        || s.matches('.').count() > 1
+        || !s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return None;
+    }
+    s.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
+
 /// A KAS amount written as a decimal (`1.5`, `-0.00000001`, `1,000`) as sompi, exactly:
-/// no floating point. `None` for more than 8 decimals or anything that isn't a number.
+/// no floating point. `None` for more than 8 decimals, a comma that isn't a thousands
+/// separator (`0,5`), or anything that isn't a number.
 pub fn parse_kas_to_sompi(s: &str) -> Option<i64> {
-    let s = s.trim().replace([',', '_'], "");
+    let s = strip_digit_grouping(s)?;
     let (negative, s) = match s.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, s.strip_prefix('+').unwrap_or(&s)),
@@ -300,6 +356,46 @@ pub fn format_sompi_exact(sompi: i64) -> String {
         let frac = format!("{frac:08}");
         format!("{sign}{int}.{}", frac.trim_end_matches('0'))
     }
+}
+
+/// Sompi as an exact KAS decimal with thousands separators in the integer part and no
+/// trailing zeros: `123456789000000` → `1,234,567.89`. What wallet amounts show.
+pub fn format_kas_exact(sompi: u64) -> String {
+    let (int, frac) = (sompi / 100_000_000, sompi % 100_000_000);
+    let int = format_number(int);
+    if frac == 0 {
+        int
+    } else {
+        let frac = format!("{frac:08}");
+        format!("{int}.{}", frac.trim_end_matches('0'))
+    }
+}
+
+/// The coin's unit on a network: `KAS` on mainnet, `TKAS` on the testnets, `SKAS` on
+/// simnet and `DKAS` on devnet (`network` as the node names it: `mainnet`, `testnet-10`).
+pub fn kas_unit(network: &str) -> &'static str {
+    match network.split('-').next().unwrap_or_default() {
+        "testnet" => "TKAS",
+        "simnet" => "SKAS",
+        "devnet" => "DKAS",
+        _ => "KAS",
+    }
+}
+
+/// The prefix of a network's addresses, with the colon: `kaspa:` on mainnet,
+/// `kaspatest:` on the testnets.
+pub fn address_prefix(network: &str) -> &'static str {
+    match network.split('-').next().unwrap_or_default() {
+        "testnet" => "kaspatest:",
+        "simnet" => "kaspasim:",
+        "devnet" => "kaspadev:",
+        _ => "kaspa:",
+    }
+}
+
+/// Whether the network's coin has a market price (only mainnet KAS trades).
+pub fn is_mainnet(network: &str) -> bool {
+    network.starts_with("mainnet")
 }
 
 /// `s` unchanged if it has at most `max_chars` characters, otherwise its start and end
@@ -356,9 +452,158 @@ pub fn kaspa_stream_tx_url(txid: &str) -> String {
     format!("https://kaspa.stream/transactions/{txid}")
 }
 
+/// Whether `c` changes how text around it shows without being seen itself: bidi
+/// overrides and isolates (which can show an address or amount reversed), and
+/// zero-width characters (which hide differences between two strings).
+fn is_invisible_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Text from outside (a label file, a payment link, a wallet file's plain header) made
+/// safe to show: control characters (terminal escape sequences, newlines) become
+/// spaces, invisible formatting characters go, runs of spaces fold into one, and it is
+/// cut to `max_chars` with an ellipsis. A label or message can then neither drive the
+/// terminal (hiding or faking the lines around it, writing the clipboard) nor reorder
+/// or hide characters on screen.
+pub fn clean_text(text: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max_chars * 4));
+    let mut count = 0;
+    let mut last_space = true;
+    for c in text.chars() {
+        if is_invisible_control(c) {
+            continue;
+        }
+        let c = if c.is_control() || c.is_whitespace() {
+            ' '
+        } else {
+            c
+        };
+        if c == ' ' {
+            if last_space {
+                continue;
+            }
+            last_space = true;
+        } else {
+            last_space = false;
+        }
+        if count == max_chars {
+            out.truncate(out.trim_end().len());
+            out.push('…');
+            return out;
+        }
+        out.push(c);
+        count += 1;
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+/// `text` with every Kaspa address cut to its prefix and first four characters and
+/// every transaction or block id (64 hex digits) replaced by `<id>`, for a log line at
+/// `warn` or above: an error may quote the address it was about (a destination on the
+/// wrong network, an output outside the account) or the transaction a node refused,
+/// and both are logged only at `debug`/`trace`.
+pub fn redact(text: &str) -> String {
+    const PREFIXES: [&str; 4] = ["kaspatest:", "kaspasim:", "kaspadev:", "kaspa:"];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    'scan: while !rest.is_empty() {
+        for prefix in PREFIXES {
+            if let Some(after) = rest.strip_prefix(prefix) {
+                let body = after
+                    .find(|c: char| !c.is_ascii_alphanumeric())
+                    .unwrap_or(after.len());
+                if body >= 8 {
+                    out.push_str(prefix);
+                    out.push_str(&after[..4]);
+                    out.push('…');
+                    rest = &after[body..];
+                    continue 'scan;
+                }
+            }
+        }
+        let hex = rest
+            .find(|c: char| !c.is_ascii_hexdigit())
+            .unwrap_or(rest.len());
+        let word_start = !out.chars().next_back().is_some_and(char::is_alphanumeric);
+        let word_end = !rest[hex..]
+            .chars()
+            .next()
+            .is_some_and(char::is_alphanumeric);
+        if hex == 64 && word_start && word_end {
+            out.push_str("<id>");
+            rest = &rest[hex..];
+            continue;
+        }
+        let c = rest.chars().next().unwrap();
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_kas_groups_the_integer_part() {
+        assert_eq!(format_kas_exact(123_456_789_000_000), "1,234,567.89");
+        assert_eq!(format_kas_exact(1_000_000_000_000), "10,000");
+        assert_eq!(format_kas_exact(1), "0.00000001");
+        assert_eq!(format_kas_exact(0), "0");
+    }
+
+    #[test]
+    fn units_and_prefixes_follow_the_network() {
+        assert_eq!(kas_unit("mainnet"), "KAS");
+        assert_eq!(kas_unit("testnet-10"), "TKAS");
+        assert_eq!(kas_unit("simnet"), "SKAS");
+        assert_eq!(address_prefix("testnet-11"), "kaspatest:");
+        assert_eq!(address_prefix("mainnet"), "kaspa:");
+        assert!(is_mainnet("mainnet"));
+        assert!(!is_mainnet("testnet-10"));
+    }
+
+    #[test]
+    fn clean_text_defuses_escapes_and_invisible_characters() {
+        assert_eq!(
+            clean_text("hi\x1b[8m\nto       kaspa:fake", 100),
+            "hi [8m to kaspa:fake"
+        );
+        assert_eq!(
+            clean_text("\x1b]52;c;ZXZpbA==\x07x", 100),
+            "]52;c;ZXZpbA== x"
+        );
+        assert_eq!(clean_text("pay\u{202E}lapyap", 100), "paylapyap");
+        assert_eq!(clean_text("a\u{200B}b\u{FEFF}c", 100), "abc");
+        assert_eq!(
+            clean_text("  Exchange  hot\twallet ", 100),
+            "Exchange hot wallet"
+        );
+        assert_eq!(clean_text("abcdef", 3), "abc…");
+        assert_eq!(clean_text("ab cdef", 3), "ab…");
+        assert_eq!(clean_text("Café Ł", 100), "Café Ł");
+    }
+
+    #[test]
+    fn usd_amounts() {
+        assert_eq!(format_usd_exact(1234.567), "$1,234.57");
+        assert_eq!(format_usd_exact(0.001), "<$0.01");
+        assert_eq!(format_usd_exact(0.0), "$0.00");
+        assert_eq!(sompi_to_usd(250_000_000, 0.1), 0.25);
+        assert_eq!(usd_to_sompi(0.25, 0.1), Some(250_000_000));
+        assert_eq!(usd_to_sompi(1.0, 0.0), None);
+        assert_eq!(usd_to_sompi(-1.0, 0.1), None);
+    }
 
     #[test]
     fn sizes() {
@@ -589,6 +834,20 @@ mod tests {
         assert_eq!(parse_kas_to_sompi("0.00000001"), Some(1));
         assert_eq!(parse_kas_to_sompi("-2"), Some(-200_000_000));
         assert_eq!(parse_kas_to_sompi("1,000.25"), Some(100_025_000_000));
+        // A comma only as a thousands separator: never a decimal comma read as one.
+        assert_eq!(parse_kas_to_sompi("1,234,567"), Some(123_456_700_000_000));
+        assert_eq!(parse_kas_to_sompi("0,5"), None);
+        assert_eq!(parse_kas_to_sompi("1,50"), None);
+        assert_eq!(parse_kas_to_sompi("1,5000"), None);
+        assert_eq!(parse_kas_to_sompi("1.000,5"), None);
+        assert_eq!(parse_kas_to_sompi(",500"), None);
+        assert_eq!(parse_usd("$1,234.56"), Some(1234.56));
+        assert_eq!(parse_usd("12.5"), Some(12.5));
+        for bad in [
+            "0,5", "1.234,56", "1e3", "inf", "NaN", "-5", "0", "", "1.2.3",
+        ] {
+            assert_eq!(parse_usd(bad), None, "{bad}");
+        }
         assert_eq!(parse_kas_to_sompi(".5"), Some(50_000_000));
         assert_eq!(parse_kas_to_sompi("0.000000001"), None);
         assert_eq!(parse_kas_to_sompi("abc"), None);
@@ -600,5 +859,37 @@ mod tests {
         assert_eq!(format_sompi_exact(150_000_000), "1.5");
         assert_eq!(format_sompi_exact(1), "0.00000001");
         assert_eq!(format_sompi_exact(-200_000_000), "-2");
+    }
+
+    #[test]
+    fn redact_cuts_ids() {
+        let id = "ab12".repeat(16);
+        assert_eq!(
+            redact(&format!(
+                "transaction {id} is already in the mempool ({id}:0)"
+            )),
+            "transaction <id> is already in the mempool (<id>:0)"
+        );
+        // Shorter and longer runs, and hex inside a word, aren't ids.
+        let short = "ab".repeat(31);
+        let long = "ab".repeat(33);
+        assert_eq!(redact(&short), short);
+        assert_eq!(redact(&long), long);
+        assert_eq!(redact(&format!("x{id}")), format!("x{id}"));
+    }
+
+    #[test]
+    fn redact_keeps_only_a_prefix() {
+        let a = format!("kaspa:{}", "q".repeat(61));
+        let t = format!("kaspatest:{}", "p".repeat(63));
+        assert_eq!(
+            redact(&format!(
+                "{a} is a kaspa address, but the wallet is on testnet-10 ({t})"
+            )),
+            "kaspa:qqqq… is a kaspa address, but the wallet is on testnet-10 (kaspatest:pppp…)"
+        );
+        // Plain words and short tokens are left alone.
+        assert_eq!(redact("the kaspa: network"), "the kaspa: network");
+        assert_eq!(redact("no address here"), "no address here");
     }
 }

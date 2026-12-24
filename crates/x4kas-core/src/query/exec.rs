@@ -1063,6 +1063,7 @@ pub fn label_source_name(source: LabelSource) -> &'static str {
         LabelSource::KaspaOrg => "kaspa_org",
         LabelSource::Kns => "kns",
         LabelSource::Heuristic => "heuristic",
+        LabelSource::Wallet => "wallet",
     }
 }
 

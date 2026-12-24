@@ -166,6 +166,8 @@ pub enum Tab {
     Monitoring,
     Mempool,
     RpcExplorer,
+    /// HD wallets: accounts, addresses, UTXOs, sending.
+    Wallet,
 }
 
 impl Tab {
@@ -177,6 +179,7 @@ impl Tab {
             Tab::Monitoring,
             Tab::Mempool,
             Tab::RpcExplorer,
+            Tab::Wallet,
         ]
     }
 
@@ -189,6 +192,7 @@ impl Tab {
             Tab::Monitoring => "Monitoring",
             Tab::Mempool => "Mempool",
             Tab::RpcExplorer => "RPC Cmds",
+            Tab::Wallet => "Wallet",
         }
     }
 }
@@ -1312,6 +1316,8 @@ pub struct App {
     /// The chain pipeline's progress (stream, index writer, analytics).
     pub chain: ChainStatus,
     pub watch: WatchState,
+    /// The wallets: files, open wallets with their accounts, addresses, UTXOs and sends.
+    pub wallets: crate::wallet::WalletsState,
     pub address: AddressState,
     pub sankey: SankeyState,
     /// The Query tab: the run in progress, the last result, the saved queries.
@@ -1452,6 +1458,21 @@ impl App {
         }
         if let Some(e) = &self.market_error {
             add(Severity::Warn, "Market data", e);
+        }
+        if let Some(e) = &self.wallets.storage_error {
+            add(Severity::Error, "Wallets", e);
+        }
+        for w in self.wallets.open.values() {
+            let what = format!("Wallet {}", w.file.display_name());
+            match &w.sync {
+                crate::wallet::SyncView::NoUtxoIndex => add(
+                    Severity::Warn,
+                    &what,
+                    "The node has no UTXO index (--utxoindex): balances and sends need one",
+                ),
+                crate::wallet::SyncView::Error(e) => add(Severity::Error, &what, e),
+                _ => {}
+            }
         }
         issues.sort_by_key(|issue| std::cmp::Reverse(issue.severity));
         issues
@@ -1944,7 +1965,8 @@ mod tests {
                 "Query",
                 "Monitoring",
                 "Mempool",
-                "RPC Cmds"
+                "RPC Cmds",
+                "Wallet"
             ]
         );
     }
@@ -1973,6 +1995,8 @@ mod tests {
         app.next_tab();
         assert_eq!(app.active_tab, Tab::RpcExplorer);
         app.next_tab();
+        assert_eq!(app.active_tab, Tab::Wallet);
+        app.next_tab();
         assert_eq!(app.active_tab, Tab::Dashboard); // wraps
     }
 
@@ -1980,9 +2004,9 @@ mod tests {
     fn prev_tab_cycles_backward() {
         let mut app = App::default();
         app.prev_tab();
-        assert_eq!(app.active_tab, Tab::RpcExplorer); // wraps from 0
+        assert_eq!(app.active_tab, Tab::Wallet); // wraps from 0
         app.prev_tab();
-        assert_eq!(app.active_tab, Tab::Mempool);
+        assert_eq!(app.active_tab, Tab::RpcExplorer);
     }
 
     // --- RpcExplorerState ---

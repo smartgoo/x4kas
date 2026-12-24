@@ -5,7 +5,7 @@ use std::sync::Arc;
 use eframe::egui::{
     self, Button, FontId, Margin, RichText, Stroke, TextEdit, Ui, WidgetText, pos2, text::CCursor,
 };
-use egui_extras::{Column, Table, TableBuilder};
+use egui_extras::{Column, Table, TableBody, TableBuilder, TableRow};
 
 pub use super::analytics::{TABLE_HEIGHT, wide_table_with_lead};
 use super::theme;
@@ -912,31 +912,50 @@ fn label_slot(ui: &mut Ui, widget: egui::Id, address: &str, label: Option<&Label
 }
 
 /// A known address's label, as a small accent chip after the address. A click edits
-/// the user's label in place, starting from the name shown.
+/// the user's label in place, starting from the name shown. An open wallet's address
+/// gets a chip of its own look (outlined, in the OK color), which no label text from
+/// another source can imitate: a label file can name an attacker's address anything,
+/// "Main / Account 1: Savings" included.
 fn label_chip(ui: &mut Ui, widget: egui::Id, label: &Label) {
+    let wallet = label.source == LabelSource::Wallet;
+    let (fill, stroke, text) = if wallet {
+        (
+            theme::SURFACE,
+            egui::Stroke::new(1.0_f32, theme::OK),
+            theme::OK,
+        )
+    } else {
+        (theme::ACCENT_DIM, egui::Stroke::NONE, theme::ACCENT_BRIGHT)
+    };
     let response = egui::Frame::new()
-        .fill(theme::ACCENT_DIM)
+        .fill(fill)
+        .stroke(stroke)
         .corner_radius(3)
         .inner_margin(Margin::symmetric(4, 1))
         .show(ui, |ui| {
             ui.add(
                 egui::Label::new(
                     RichText::new(&label.name)
-                        .color(theme::ACCENT_BRIGHT)
+                        .color(text)
                         .size(theme::SMALL_FONT_SIZE),
                 )
                 .sense(egui::Sense::click()),
             )
         })
         .inner
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!(
-            "{}\nClick to edit your label",
-            match label.source {
-                LabelSource::User => "Your label".to_string(),
-                source => format!("Label from {}", source.label()),
-            }
-        ));
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    // An open wallet's address is labelled in the Wallet tab, where the label lives.
+    if wallet {
+        response.on_hover_text("An address of your open wallet (label it in the Wallet tab)");
+        return;
+    }
+    let response = response.on_hover_text(format!(
+        "{}\nClick to edit your label",
+        match label.source {
+            LabelSource::User => "Your label".to_string(),
+            source => format!("Label from {}", source.label()),
+        }
+    ));
     if response.clicked() {
         start_label_edit(ui.ctx(), widget, &label.name);
     }
@@ -1364,6 +1383,38 @@ pub fn page_table(ui: &mut Ui, max_height: f32) -> TableBuilder<'_> {
         .sense(egui::Sense::click())
         .max_scroll_height(max_height)
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+}
+
+/// The rows of a table body, each `row_height` tall: `body.rows` with the hovered row
+/// found by where the pointer is. egui_extras highlights a row only while the row
+/// itself is the hovered widget, which it isn't while the pointer is on a cell's
+/// selectable text (the label is an interactive widget over the row), so the row would
+/// lose its highlight there. As egui_extras does, the row under the pointer is noted
+/// after it is drawn and highlighted from the next frame on.
+pub fn table_rows(
+    mut body: TableBody<'_>,
+    row_height: f32,
+    rows: usize,
+    mut add_row: impl FnMut(&mut TableRow<'_, '_>),
+) {
+    let ui = body.ui_mut();
+    let id = ui.id().with("x4kas_hovered_row");
+    let ctx = ui.ctx().clone();
+    let layer = ui.layer_id();
+    let clip = ui.clip_rect();
+    let x_range = ui.max_rect().x_range();
+    let hovered = ctx.data_mut(|d| d.remove_temp::<usize>(id));
+    body.rows(row_height, rows, |mut row| {
+        let index = row.index();
+        if hovered == Some(index) {
+            row.set_hovered(true);
+        }
+        add_row(&mut row);
+        let rect = egui::Rect::from_x_y_ranges(x_range, row.response().rect.y_range());
+        if ctx.rect_contains_pointer(layer, clip.intersect(rect)) {
+            ctx.data_mut(|d| d.insert_temp(id, index));
+        }
+    });
 }
 
 /// `height` rounded down to a whole number of `row_height`-tall rows (at least one), so

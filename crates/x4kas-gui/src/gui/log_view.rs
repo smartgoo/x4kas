@@ -13,7 +13,7 @@ use super::log_table::{
     RowSelection, cell, copy_button, copy_requested, footer_height, header_height, level_color,
     level_combo, pause_button, search_line, selectable_table,
 };
-use super::widgets::{placeholder, table_header, table_row_height};
+use super::widgets::{placeholder, table_header, table_row_height, table_rows};
 use x4kas_core::format::{format_clock_ms, format_number};
 use x4kas_core::logging::{BUFFER_RECORDS, LogBuffer, LogLevel, LogRecord};
 
@@ -200,7 +200,7 @@ impl LogViewer {
                 .column(Column::remainder().at_least(200.0).clip(true));
             table_header(table, &["Time (UTC)", "Level", "Source", "Message"]).body(|body| {
                 if shown.is_empty() {
-                    body.rows(row_height, 1, |mut row| {
+                    table_rows(body, row_height, 1, |row| {
                         row.col(|_| {});
                         row.col(|_| {});
                         row.col(|_| {});
@@ -210,7 +210,7 @@ impl LogViewer {
                 }
                 let records = &self.records;
                 let key_at = |i: usize| records[shown[i]].seq;
-                body.rows(row_height, shown.len(), |mut row| {
+                table_rows(body, row_height, shown.len(), |row| {
                     let index = row.index();
                     let record = &records[shown[index]];
                     row.set_selected(self.selection.contains(record.seq));

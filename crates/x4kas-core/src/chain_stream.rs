@@ -202,6 +202,20 @@ async fn stream(
                 tracing::warn!("a chain stream sink has stopped; it gets no more batches");
             }
         }
+        // With every sink gone (the index writer crashed), fetching on would only
+        // report a sync nothing records: the pipeline stops, saying so.
+        if !sinks.is_empty() && closed.iter().all(|c| *c) {
+            let mut app = app.write().await;
+            let error = app
+                .chain
+                .write_error
+                .clone()
+                .unwrap_or_else(|| "the index writer stopped".to_string());
+            app.chain.set_phase(ChainPhase::Error(error));
+            app.mark_dirty();
+            tracing::error!("chain stream stopped: no sink is left to index its batches");
+            return;
+        }
 
         // An empty batch means the tip has been reached.
         if !synced && block_count == 0 {

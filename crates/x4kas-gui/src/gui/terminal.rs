@@ -199,5 +199,18 @@ fn shell() -> (String, Vec<String>) {
                 "/bin/sh".into()
             }
         });
-    (shell, vec!["-l".into()])
+    // The app runs with a private umask for its own files (`config::protect_data_dir`);
+    // the shell gets back the one the app was launched with, or everything the user
+    // creates in the terminal would be owner-only.
+    match x4kas_core::config::launch_umask() {
+        Some(mask) => (
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                format!("umask {mask:03o}; exec \"$0\" -l"),
+                shell,
+            ],
+        ),
+        None => (shell, vec!["-l".into()]),
+    }
 }

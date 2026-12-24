@@ -744,7 +744,8 @@ pub fn hex(hash: &Hash32) -> String {
 /// A 32-byte hash from hex.
 pub fn parse_hex(s: &str) -> Option<Hash32> {
     let s = s.trim();
-    if s.len() != 64 {
+    // Hex digits only: the slices below are by byte, and `from_str_radix` takes a sign.
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = [0u8; 32];
@@ -787,6 +788,9 @@ mod tests {
         let h = [0xabu8; 32];
         assert_eq!(parse_hex(&hex(&h)), Some(h));
         assert_eq!(parse_hex("abc"), None);
+        // 64 bytes, not 64 hex digits: refused, never sliced inside a character.
+        assert_eq!(parse_hex(&format!("{}€a", "a".repeat(61))), None);
+        assert_eq!(parse_hex(&format!("+f{}", "a".repeat(62))), None);
     }
 
     #[test]

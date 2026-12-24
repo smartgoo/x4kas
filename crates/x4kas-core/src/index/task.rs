@@ -12,7 +12,7 @@ use tokio::sync::{RwLock, mpsc};
 use super::writer::IndexWriter;
 use super::{IndexStore, Position};
 use crate::analytics::{AnalyticsEngine, coinbase_miners};
-use crate::app::App;
+use crate::app::{App, ChainPhase};
 use crate::chain_stream::{BatchSender, ChainBatch, SINK_QUEUE};
 use crate::format::now_ms;
 use crate::labels::{LabelBook, MinerTally};
@@ -124,7 +124,28 @@ fn run(
         if batch.jumped {
             writer.mark_jump();
         }
-        let result = writer.apply(&batch.response);
+        // A panic in the writer (a bug on an odd transaction) must not kill the thread
+        // silently: it is reported as the index's error and stops the pipeline, since
+        // the writer's in-memory state can't be trusted past it.
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            writer.apply(&batch.response)
+        })) {
+            Ok(result) => result,
+            Err(panic) => {
+                let what = panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                let error = format!("the index writer crashed: {what}");
+                tracing::error!("{error}; the chain pipeline stops (Resync to start it again)");
+                let mut app = app.blocking_write();
+                app.chain.write_error = Some(error.clone());
+                app.chain.set_phase(ChainPhase::Error(error));
+                app.mark_dirty();
+                break;
+            }
+        };
         batches += 1;
         // Logged here, before pruning and the app lock, so the time is the batch's own
         // and the GUI doesn't wait on the logging.

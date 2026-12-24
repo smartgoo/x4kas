@@ -8,7 +8,7 @@ use super::theme;
 use super::widgets::{
     address, card_with_header, direct_node_placeholder, fit_label, kv, kv_columns, kv_grid,
     kv_with, open_page, or_dash, placeholder, request_address, section_title, signed_label,
-    subheader, whole_rows,
+    subheader, table_rows, whole_rows,
 };
 use x4kas_core::analytics::{AggregatedView, InspectionCounts, ScriptClassCounts};
 use x4kas_core::app::{AnalyticsPanel, App, ChainPhase, TimeWindow};
@@ -574,7 +574,7 @@ pub fn wide_table_with_lead<const N: usize>(
                 });
                 return;
             }
-            body.rows(row_height, rows.len(), |mut row| {
+            table_rows(body, row_height, rows.len(), |row| {
                 let index = row.index();
                 for (i, cell) in rows[index].iter().enumerate() {
                     row.col(|ui| {

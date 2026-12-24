@@ -24,6 +24,7 @@ mod settings;
 mod terminal;
 mod theme;
 mod toasts;
+mod wallet;
 mod widgets;
 
 use std::sync::Arc;
@@ -46,6 +47,7 @@ use sankey::SankeyWindowUi;
 use settings::SettingsPage;
 use terminal::TerminalPane;
 use toasts::Toasts;
+use wallet::WalletTab;
 use widgets::kv;
 use x4kas_core::app::{
     ActiveConnection, App, ChainPhase, ConnectionStatus, HealthIssue, Severity, StartPoint, Tab,
@@ -82,9 +84,9 @@ pub fn run(
         ConnectionSettings::default()
     });
     let remote = args.url.clone().map(|url| {
+        settings.switch_network(&args.network);
         settings.kind = ConnectionKind::Url;
         settings.url = url.clone();
-        settings.network = args.network.clone();
         RemoteTarget {
             url: Some(url),
             network: args.network.clone(),
@@ -180,6 +182,8 @@ enum EscTarget {
     Flows,
     /// The Query tab's save dialog.
     QueryDialog,
+    /// A Wallet tab dialog (open, create, send…).
+    WalletDialog,
     /// The Settings page's reset confirmation.
     SettingsDialog,
     Pane,
@@ -260,6 +264,7 @@ struct GuiApp {
     dialogs: dialogs::Dialogs,
     toasts: Toasts,
     query: QueryTab,
+    wallet: WalletTab,
 }
 
 impl GuiApp {
@@ -311,6 +316,7 @@ impl GuiApp {
             dialogs: dialogs::Dialogs::default(),
             toasts: Toasts::default(),
             query,
+            wallet: WalletTab::default(),
         }
     }
 
@@ -363,8 +369,22 @@ impl GuiApp {
             || self.dialogs.any_open()
             || app.sankey.open
             || app.address.flows.open
-            || self.query.modal_open()
+            || self.tab_modal(app, Tab::Query)
             || self.settings.modal_open()
+            || self.tab_modal(app, Tab::Wallet)
+    }
+
+    /// Whether `tab`'s own dialog (the Query tab's save dialog, a Wallet tab dialog) is
+    /// on show: only while that tab is drawn. One left open on a tab that isn't (another
+    /// tab or a page is up) isn't on screen, and must not take Esc and the shortcuts.
+    fn tab_modal(&self, app: &App, tab: Tab) -> bool {
+        self.page.is_none()
+            && app.active_tab == tab
+            && match tab {
+                Tab::Query => self.query.modal_open(),
+                Tab::Wallet => self.wallet.modal_open(),
+                _ => false,
+            }
     }
 
     /// What this frame's Esc closes, if anything.
@@ -382,8 +402,10 @@ impl GuiApp {
             Some(EscTarget::Sankey)
         } else if app.address.flows.open {
             Some(EscTarget::Flows)
-        } else if self.query.modal_open() {
+        } else if self.tab_modal(app, Tab::Query) {
             Some(EscTarget::QueryDialog)
+        } else if self.tab_modal(app, Tab::Wallet) {
+            Some(EscTarget::WalletDialog)
         } else if self.page == Some(Page::Settings) && self.settings.modal_open() {
             Some(EscTarget::SettingsDialog)
         } else if app.explorer.pane.is_some() {
@@ -498,6 +520,7 @@ impl GuiApp {
         widgets::set_testnet(ctx, testnet);
         widgets::set_direct(ctx, app.connection.is_direct());
         widgets::set_labels(ctx, app.labels.clone());
+        self.wallet.auto_lock(ctx, &mut app);
 
         // The Health page on show is someone looking: nothing logged so far is new.
         let unseen = match &self.log_buffer {
@@ -573,6 +596,12 @@ impl GuiApp {
                 Tab::Monitoring => self.monitoring.show(ui, &mut app, &self.cmd_tx),
                 Tab::Mempool => mempool::show(ui, &app),
                 Tab::RpcExplorer => rpc_explorer::show(ui, &mut app, &self.cmd_tx),
+                Tab::Wallet => self.wallet.show(
+                    ui,
+                    &mut app,
+                    &self.cmd_tx,
+                    esc == Some(EscTarget::WalletDialog),
+                ),
             }
         });
         // Label edits from any address widget (chip, right-click menu, Settings).
@@ -713,13 +742,14 @@ fn handle_shortcuts(
     explorer: &mut ExplorerUi,
     modal_open: bool,
 ) {
-    const TAB_KEYS: [Key; 6] = [
+    const TAB_KEYS: [Key; 7] = [
         Key::Num1,
         Key::Num2,
         Key::Num3,
         Key::Num4,
         Key::Num5,
         Key::Num6,
+        Key::Num7,
     ];
 
     // Works even while the terminal or a text field has focus.

@@ -2,6 +2,9 @@
 
 A Bloomberg Terminal inspired all-in-one Kaspa desktop app. 
 
+> [!CAUTION]
+> **EXPERIMENTAL: do NOT use x4kas for mainnet funds.** x4kas is experimental software and its wallet has not been audited. Bugs could lose funds. Use the wallet on a testnet only.
+
 > [!WARNING]
 > **Beta:** x4kas is in beta. Expect bugs, inaccurate data, and changes. Please report issues.
 
@@ -20,9 +23,10 @@ Two binaries are provided to support different modes of interaction:
 - **Address index**: local index of the chain with balances, history, counterparties, ownership clustering and peel chains
 - **Queries**: query builder and text language over transactions, blocks, payouts and addresses, with saved queries and alerts
 - **Watchlists**: named lists of addresses monitored in real time, with alert rules per list
+- **Wallet** (experimental, not for mainnet funds): HD wallets on rusty-kaspa's wallet SDK: several open at once, BIP44 accounts with their receive and change addresses, address scanning, a UTXO view with freezing, and sends with automatic or manual UTXO selection
 - **RPC console**: 36 read-only node RPC methods with a JSON viewer
 - **Export**: CSV/JSON for transactions, flows, blocks and query results
-- **CLI**: `x4kas-cli` for headless RPC, indexing, queries, address lookups and watching
+- **CLI**: `x4kas-cli` for headless RPC, indexing, queries, address lookups, watching and wallets
 
 ## Getting Started
 
@@ -106,12 +110,43 @@ x4kas-cli watch --list Exchanges
 # Labels
 x4kas-cli labels set kaspa:qq... "My wallet"
 
+# Wallets (~/.x4kas/wallets/; passwords are asked for, or read with --password-file)
+x4kas-cli wallet create "Savings" --words 24
+x4kas-cli --url ws://127.0.0.1:17110 wallet balance
+x4kas-cli wallet address list --chain receive
+x4kas-cli --url ws://127.0.0.1:17110 wallet utxo list
+x4kas-cli --url ws://127.0.0.1:17110 wallet send kaspa:qq... 12.5 --utxo <txid>:0
+x4kas-cli wallet receive --amount 5 --qr      # a payment link and its QR code
+x4kas-cli wallet backup                       # show the recovery phrase, confirm it
+x4kas-cli wallet label import sparrow-labels.jsonl   # BIP329 labels
+x4kas-cli wallet pskb create kaspa:qq... 10 > unsigned.pskb   # watch-only: sign elsewhere
+x4kas-cli wallet pskb sign unsigned.pskb > signed.pskb        # on the offline machine
+x4kas-cli wallet speed-up <txid> --fee-rate 5                 # replace a stuck transaction
+x4kas-cli wallet message sign "I own this address"
+
 # Logs
 x4kas-cli logs settings --level debug
 x4kas-cli logs tail -f --level warn
 ```
 
 Index-reading commands (`address`, `query run`) need the index to be free: they can't run while the GUI (connected to a node) or `index run` holds it. Run `x4kas-cli <command> --help` for details.
+
+## Wallets
+
+> [!CAUTION]
+> **EXPERIMENTAL: do NOT use the wallet for mainnet funds.** It has not been audited. Use it on a testnet only.
+
+Wallets are rusty-kaspa wallet SDK files (the format kaspa-ng and kaspa-cli use), encrypted with their password, under `~/.x4kas/wallets/`. To use a kaspa-ng or kaspa-cli wallet, import a copy of its file from `~/.kaspa/`. Several wallets can be open at once. Each follows the node x4kas is connected to (a URL or the public resolver), which needs a UTXO index (`--utxoindex`), on a connection of its own. Accounts are BIP44 (`m/44'/111111'/<account>'`, hardened to the account, then `/<chain>/<index>`), so their extended public key can be imported elsewhere as a watch-only account. Frozen UTXOs are kept beside the wallet file (`<wallet>.coins.toml`) and only x4kas respects them. A reset never deletes the wallets.
+
+- **Backups:** a key counts as backed up once three of its words were asked back. Until then the wallet reminds you; its recovery phrase can be shown again with the password (right-click the key, or `x4kas-cli wallet backup`).
+- **Auto-lock:** open wallets close after 15 minutes without input and when the computer wakes from sleep (Settings › Wallets).
+- **Before sending:** the confirmation shows each destination in groups of four characters and warns about an address of your own wallet, one never paid before, a send taking half the balance or more, and fees of 5% of the amount or more.
+- **Receiving:** the receive card makes a `kaspa:` payment link with an amount and its QR code, and warns once more than 20 unused receive addresses in a row would hide funds from other wallets restoring the words. A payment link pasted into Send fills the address and the amount.
+- **Privacy:** through the public resolver, a node someone else runs sees every address of your open wallets. Use your own node with `--utxoindex`.
+- **Labels:** label your addresses, transactions and UTXOs; they show as "Wallet / Account" across the app while the wallet is open, and import and export as BIP329 (Sparrow, Electrum). Labels are kept beside the wallet file, not encrypted.
+- **Before sending:** a privacy check shows which of your addresses the send links together and whether its change output stands out, using x4kas's own clustering heuristics.
+- **Offline signing:** a watch-only account makes an unsigned PSKB, a wallet with the key signs it offline, and a connected one broadcasts it.
+- **Also:** USD values and amounts typed in USD (CoinGecko), speeding up a stuck transaction (replace by fee), message signing and verification, history export to CSV, and a UTXO list you can filter and sort, with ages, and freeze by address.
 
 ## Logs
 
@@ -122,7 +157,7 @@ The GUI writes a log file per day to `~/.x4kas/logs/` (`x4kas.<date>.log`, the l
 - Historical charts for data
 - Embedded Kaspa node
 - Analysis against local node's RocksDB instance
-- Add Wallet functionality
+- Wallet: multisig accounts, hardware wallets
 - Full support for KCCs
 - SilverScript/Argent (no idea what this looks like yet but needs to be on roadmap :) )
 - Ecosystem integrations (Name services, messaging, etc)

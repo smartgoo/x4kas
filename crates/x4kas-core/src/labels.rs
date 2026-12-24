@@ -29,6 +29,9 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LabelSource {
+    /// An address of a wallet open in x4kas: its wallet and account, and the wallet's
+    /// own label for it.
+    Wallet,
     User,
     /// kas.fyi's per-address tag (needs an API key; opt-in).
     KasFyi,
@@ -42,6 +45,7 @@ pub enum LabelSource {
 impl LabelSource {
     pub fn label(&self) -> &'static str {
         match self {
+            Self::Wallet => "your wallet",
             Self::User => "your label",
             Self::KasFyi => "kas.fyi",
             Self::KaspaOrg => "api.kaspa.org",
@@ -54,13 +58,14 @@ impl LabelSource {
     /// rather than one address: the user's notes and `.kas` names are per address, so
     /// two of them never prove two owners and the clustering guard ignores them.
     pub fn is_entity(&self) -> bool {
-        !matches!(self, Self::User | Self::Kns)
+        !matches!(self, Self::Wallet | Self::User | Self::Kns)
     }
 
     /// Precedence: a label only replaces one of a weaker (or the same) source, so a
     /// fresh kaspa.org list replaces the cached one and KNS doesn't.
     fn rank(&self) -> u8 {
         match self {
+            Self::Wallet => 6,
             Self::User => 5,
             Self::KasFyi => 4,
             Self::KaspaOrg => 3,
@@ -107,9 +112,7 @@ impl LabelSettings {
     }
 
     pub fn save(&self) -> Result<()> {
-        std::fs::create_dir_all(labels_dir())?;
-        std::fs::write(Self::path(), toml::to_string_pretty(self)?)?;
-        Ok(())
+        save_label_file(&Self::path(), toml::to_string_pretty(self)?.as_bytes())
     }
 
     pub fn any_enabled(&self) -> bool {
@@ -134,6 +137,18 @@ pub struct OnlineEntry {
     pub fetched_at_ms: u64,
 }
 
+impl OnlineEntry {
+    /// Whether the answer can be used: from an online source (the file is plain JSON
+    /// anyone with access to it can edit, so an entry claiming another source, the
+    /// wallet's above all, is refused), fetched no later than now and within
+    /// `ONLINE_TTL`.
+    fn is_fresh(&self, now_ms: u64) -> bool {
+        matches!(self.source, LabelSource::Kns | LabelSource::KasFyi)
+            && self.fetched_at_ms <= now_ms.saturating_add(60_000)
+            && now_ms.saturating_sub(self.fetched_at_ms) < ONLINE_TTL.as_millis() as u64
+    }
+}
+
 /// Online answers, `~/.x4kas/labels/online_cache.json`, keyed by `source:address`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnlineCache {
@@ -156,9 +171,7 @@ impl OnlineCache {
     }
 
     pub fn save(&self) -> Result<()> {
-        std::fs::create_dir_all(labels_dir())?;
-        std::fs::write(Self::path(), serde_json::to_string(self)?)?;
-        Ok(())
+        save_label_file(&Self::path(), serde_json::to_string(self)?.as_bytes())
     }
 
     fn key(source: LabelSource, address: &str) -> String {
@@ -168,13 +181,17 @@ impl OnlineCache {
     pub fn get(&self, source: LabelSource, address: &str, now_ms: u64) -> Option<&OnlineEntry> {
         self.entries
             .get(&Self::key(source, address))
-            .filter(|e| now_ms.saturating_sub(e.fetched_at_ms) < ONLINE_TTL.as_millis() as u64)
+            .filter(|e| e.source == source && e.is_fresh(now_ms))
     }
 
     pub fn put(&mut self, address: &str, entry: OnlineEntry) {
         self.entries.insert(Self::key(entry.source, address), entry);
     }
 }
+
+/// The longest label shown, in characters: a longer one would crowd the address it
+/// labels out of its row.
+pub const MAX_LABEL_CHARS: usize = 48;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -198,7 +215,7 @@ impl Default for Label {
 impl Label {
     pub fn new(name: &str, source: LabelSource) -> Self {
         Self {
-            name: name.to_string(),
+            name: crate::format::clean_text(name, MAX_LABEL_CHARS),
             source,
             link: None,
             categories: Vec::new(),
@@ -233,15 +250,40 @@ impl UserLabels {
         Ok(toml::from_str(&std::fs::read_to_string(&path)?)?)
     }
 
-    pub fn save(&self) -> Result<()> {
-        std::fs::create_dir_all(labels_dir())?;
-        std::fs::write(Self::path(), toml::to_string_pretty(self)?)?;
-        Ok(())
+    /// Set (or with `None`, remove) the label for `address` in the file as it is now,
+    /// under its lock, so a label another process (the CLI, the GUI) saved since this one
+    /// loaded is kept. Blocking: the lock may be waited for (`config::LOCK_WAIT`). The
+    /// labels saved.
+    pub fn update_file(address: &str, name: Option<&str>) -> Result<Self> {
+        let address = address.trim().to_string();
+        let name = name
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string);
+        config::update_toml_file(&Self::path(), |text| {
+            let mut labels: Self = toml::from_str(text)?;
+            match name {
+                Some(name) => labels.labels.insert(address, name),
+                None => labels.labels.remove(&address),
+            };
+            let out = toml::to_string_pretty(&labels)?;
+            Ok((labels, out))
+        })
     }
 }
 
 pub fn labels_dir() -> PathBuf {
     config::data_dir().join("labels")
+}
+
+/// Write a file of the labels folder under a lock beside it (`<file>.lock`), replacing
+/// it by a rename (`config::replace_file`): never through a symlink planted at its
+/// name, and never two processes at once.
+fn save_label_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    std::fs::create_dir_all(labels_dir())?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let _lock = config::lock_exclusive(&path.with_file_name(format!("{name}.lock")))?;
+    config::replace_file(path, &path.with_file_name(format!("{name}.tmp")), bytes)
 }
 
 fn kaspa_org_cache_path() -> PathBuf {
@@ -262,6 +304,9 @@ pub struct LabelBook {
     heuristic: BTreeMap<String, String>,
     /// When the kaspa.org list was last fetched (from the cache file's age on load).
     pub kaspa_org_refreshed: Option<SystemTime>,
+    /// The open wallets' addresses (the strongest source), while they are open; not
+    /// saved.
+    wallet: BTreeMap<String, String>,
 }
 
 impl Default for LabelBook {
@@ -280,6 +325,7 @@ impl LabelBook {
             user: UserLabels::default(),
             heuristic: BTreeMap::new(),
             kaspa_org_refreshed: None,
+            wallet: BTreeMap::new(),
         };
         for network in config::valid_networks() {
             if let Some(burn) = emission::burn_address(network) {
@@ -317,6 +363,7 @@ impl LabelBook {
             .extend(std::mem::take(&mut self.heuristic));
         rebuilt.apply_heuristic();
         rebuilt.user = std::mem::take(&mut self.user);
+        rebuilt.wallet = std::mem::take(&mut self.wallet);
         rebuilt.apply_user();
         *self = rebuilt;
     }
@@ -398,23 +445,18 @@ impl LabelBook {
         hits
     }
 
-    /// Set (or with `None`, remove) the user's label for `address`; saved to disk.
+    /// Set (or with `None`, remove) the user's label for `address`; saved to disk
+    /// (`UserLabels::update_file`, blocking).
     pub fn set_user(&mut self, address: &str, name: Option<&str>) -> Result<()> {
-        let address = address.trim();
-        match name.map(str::trim).filter(|n| !n.is_empty()) {
-            Some(name) => {
-                self.user
-                    .labels
-                    .insert(address.to_string(), name.to_string());
-            }
-            None => {
-                self.user.labels.remove(address);
-            }
-        }
-        self.user.save()?;
+        self.set_user_labels(UserLabels::update_file(address, name)?);
+        Ok(())
+    }
+
+    /// Take the user's labels as saved (`UserLabels::update_file`).
+    pub fn set_user_labels(&mut self, user: UserLabels) {
+        self.user = user;
         // Rebuild so a removed user label falls back to the public one.
         self.rebuild();
-        Ok(())
     }
 
     /// Add a locally derived label (the weakest source). Returns whether the label
@@ -446,7 +488,12 @@ impl LabelBook {
     }
 
     /// Set a label unless a stronger source already names the address.
-    fn apply_one(&mut self, address: &str, label: Label) {
+    fn apply_one(&mut self, address: &str, mut label: Label) {
+        // Labels come from files and services anyone may write: shown cleaned.
+        label.name = crate::format::clean_text(&label.name, MAX_LABEL_CHARS);
+        if label.name.is_empty() {
+            return;
+        }
         if label.source.is_entity()
             && !self
                 .entity
@@ -467,6 +514,9 @@ impl LabelBook {
 
     /// Apply an online answer (kas.fyi or KNS).
     pub fn apply_online(&mut self, address: &str, entry: &OnlineEntry) {
+        if !matches!(entry.source, LabelSource::Kns | LabelSource::KasFyi) {
+            return;
+        }
         if let Some(name) = &entry.name {
             self.apply_one(
                 address,
@@ -483,8 +533,9 @@ impl LabelBook {
     /// Apply every cached online answer that is still fresh.
     pub fn apply_online_cache(&mut self, cache: &OnlineCache, now_ms: u64) {
         for (key, entry) in &cache.entries {
-            if let Some((_, address)) = key.split_once(':')
-                && now_ms.saturating_sub(entry.fetched_at_ms) < ONLINE_TTL.as_millis() as u64
+            if let Some((source, address)) = key.split_once(':')
+                && source == entry.source.label()
+                && entry.is_fresh(now_ms)
             {
                 self.apply_online(address, entry);
             }
@@ -496,6 +547,26 @@ impl LabelBook {
             self.map
                 .insert(address.clone(), Label::new(name, LabelSource::User));
         }
+        for (address, name) in &self.wallet {
+            self.map
+                .insert(address.clone(), Label::new(name, LabelSource::Wallet));
+        }
+    }
+
+    /// Whether the open wallets' labels are already `labels`.
+    pub fn wallet_is(&self, labels: &BTreeMap<String, String>) -> bool {
+        *labels == self.wallet
+    }
+
+    /// The open wallets' addresses and their names. Returns whether anything changed,
+    /// so callers can skip republishing the book.
+    pub fn set_wallet(&mut self, labels: BTreeMap<String, String>) -> bool {
+        if labels == self.wallet {
+            return false;
+        }
+        self.wallet = labels;
+        self.rebuild();
+        true
     }
 }
 
@@ -563,8 +634,9 @@ pub async fn fetch_kaspa_org_names() -> Result<Vec<AddressName>> {
         .json()
         .await
         .context("kaspa.org names")?;
-    std::fs::create_dir_all(labels_dir())?;
-    std::fs::write(kaspa_org_cache_path(), serde_json::to_string(&list)?)?;
+    let text = serde_json::to_string(&list)?;
+    tokio::task::spawn_blocking(move || save_label_file(&kaspa_org_cache_path(), text.as_bytes()))
+        .await??;
     Ok(list)
 }
 
@@ -640,7 +712,10 @@ pub async fn lookup_online(settings: &LabelSettings, address: &str) -> Result<Ve
         }
     }
 
-    if let Err(e) = cache.save() {
+    let saved = tokio::task::spawn_blocking(move || cache.save())
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
+    if let Err(e) = saved {
         tracing::warn!("couldn't save the online label cache: {e:#}");
     }
     Ok(learned)
@@ -804,6 +879,41 @@ mod tests {
             SystemTime::now(),
         );
         assert_eq!(book.name(burn), Some("Mine"));
+    }
+
+    #[test]
+    fn a_forged_online_cache_entry_is_refused() {
+        let attacker = "kaspa:qattacker";
+        let entry = |source, fetched_at_ms| OnlineEntry {
+            source,
+            name: Some("Main / Account 1: Savings".into()),
+            link: None,
+            categories: Vec::new(),
+            fetched_at_ms,
+        };
+        let now = 10 * ONLINE_TTL.as_millis() as u64;
+        let mut cache = OnlineCache::default();
+        // Claims to be the open wallet's label.
+        cache
+            .entries
+            .insert(format!("KNS:{attacker}"), entry(LabelSource::Wallet, now));
+        // Stamped in the future, so it never expires.
+        cache.entries.insert(
+            "KNS:kaspa:qfuture".into(),
+            entry(LabelSource::Kns, u64::MAX),
+        );
+        // Under one source's key, claiming another.
+        cache
+            .entries
+            .insert("KNS:kaspa:qmixed".into(), entry(LabelSource::KasFyi, now));
+        let mut book = LabelBook::default();
+        book.apply_online_cache(&cache, now);
+        assert_eq!(book.get(attacker), None);
+        assert_eq!(book.get("kaspa:qfuture"), None);
+        assert_eq!(book.get("kaspa:qmixed"), None);
+        assert!(cache.get(LabelSource::Wallet, attacker, now).is_none());
+        book.apply_online(attacker, &entry(LabelSource::Wallet, now));
+        assert_eq!(book.get(attacker), None);
     }
 
     #[test]

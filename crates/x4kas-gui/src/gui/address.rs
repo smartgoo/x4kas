@@ -13,7 +13,7 @@ use super::theme;
 use super::widgets::{
     CARD_GAP, address, block_hash, card, card_with_header, copy_value, kv, kv_columns, kv_grid,
     kv_with, link_table, or_dash, page_table, placeholder, subheader, table_header,
-    table_row_height, transaction_id, weighted_columns,
+    table_row_height, table_rows, transaction_id, weighted_columns,
 };
 use x4kas_core::app::{AddressView, App, ExportOrigin, ExportStatus};
 use x4kas_core::controller::{CommandSender, UiCommand};
@@ -342,7 +342,7 @@ fn transactions(
             ],
         )
         .body(|body| {
-            body.rows(row_height, rows.len(), |mut row| {
+            table_rows(body, row_height, rows.len(), |row| {
                 let tx = &rows[row.index()];
                 row.col(|ui| {
                     transaction_id(ui, &tx.txid);

@@ -30,8 +30,8 @@ use super::widgets::{
     CARD_GAP, address as address_widget, block_hash, card, card_with_header, command_key,
     copy_value, copy_value_of, kv, kv_columns, kv_grid, kv_with, label_search_popup, link_table,
     open_page, or_dash, page_table, placeholder, primary_button, set_in_explorer, subheader,
-    table_header, table_row_height, transaction_id, transaction_id_in_block, weighted_columns,
-    yes_no,
+    table_header, table_row_height, table_rows, transaction_id, transaction_id_in_block,
+    weighted_columns, yes_no,
 };
 use x4kas_core::app::{AnalyticsPanel, App, ConnectionStatus, ExportOrigin};
 use x4kas_core::controller::{CommandSender, UiCommand};
@@ -713,7 +713,7 @@ fn latest_blocks(ui: &mut Ui, app: &App) {
             .column(Column::auto().at_least(90.0))
             .column(Column::auto().at_least(60.0));
         table_header(table, &["Block", "DAA score", "Parents"]).body(|body| {
-            body.rows(row_height, blocks.len(), |mut row| {
+            table_rows(body, row_height, blocks.len(), |row| {
                 let block = blocks[row.index()];
                 row.col(|ui| {
                     block_hash(ui, &block.hash, false);
@@ -813,7 +813,7 @@ pub(super) fn protocol_transactions(ui: &mut Ui, data: &ProtocolPageData, cmd_tx
                 ],
             )
             .body(|body| {
-                body.rows(row_height, rows.len(), |mut row| {
+                table_rows(body, row_height, rows.len(), |row| {
                     let tx = &rows[row.index()];
                     row.col(|ui| {
                         transaction_id(ui, &tx.txid);
@@ -1083,7 +1083,7 @@ pub(super) fn block_transactions(ui: &mut Ui, app: &App, view: &BlockView) {
             ],
         )
         .body(|body| {
-            body.rows(row_height, view.transactions.len(), |mut row| {
+            table_rows(body, row_height, view.transactions.len(), |row| {
                 let tx = &view.transactions[row.index()];
                 row.col(|ui| {
                     transaction_id_in_block(ui, &tx.txid, Some(&view.hash));
@@ -1308,7 +1308,7 @@ pub(super) fn tx_inputs(ui: &mut Ui, view: &TxView) {
             .column(Column::remainder().at_least(120.0))
             .column(Column::auto().at_least(100.0));
         table_header(table, &["#", "Spends output", "Address", "Amount (KAS)"]).body(|body| {
-            body.rows(row_height, view.inputs.len(), |mut row| {
+            table_rows(body, row_height, view.inputs.len(), |row| {
                 let i = row.index();
                 let input = &view.inputs[i];
                 row.col(|ui| {
@@ -1348,7 +1348,7 @@ pub(super) fn tx_outputs(ui: &mut Ui, view: &TxView) {
             .column(Column::auto().at_least(100.0))
             .column(Column::auto().at_least(70.0));
         table_header(table, &["#", "Address", "Amount (KAS)", "Note"]).body(|body| {
-            body.rows(row_height, view.outputs.len(), |mut row| {
+            table_rows(body, row_height, view.outputs.len(), |row| {
                 let i = row.index();
                 let output = &view.outputs[i];
                 row.col(|ui| {

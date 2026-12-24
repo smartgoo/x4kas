@@ -24,6 +24,14 @@ async-channel.workspace = true
 indexmap.workspace = true
 fjall.workspace = true
 kaspa-addresses.workspace = true
+kaspa-wallet-core.workspace = true
+kaspa-wallet-keys.workspace = true
+kaspa-bip32.workspace = true
+kaspa-consensus-core.workspace = true
+kaspa-txscript.workspace = true
+kaspa-wallet-pskt.workspace = true
+borsh.workspace = true
+qrcode.workspace = true
 log.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -31,7 +39,11 @@ tracing-appender.workspace = true
 tracing-log.workspace = true
 regex.workspace = true
 workflow-log.workspace = true
+workflow-core.workspace = true
 sysinfo.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

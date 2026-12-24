@@ -7,6 +7,7 @@ mod labels;
 mod logs;
 mod query;
 mod rpc;
+mod wallet;
 mod watch;
 mod watchlist;
 
@@ -22,6 +23,7 @@ use crate::labels::LabelsCommand;
 use crate::logs::LogsCommand;
 use crate::query::QueryCommand;
 use crate::rpc::RpcCall;
+use crate::wallet::WalletCommand;
 use crate::watch::WatchArgs;
 use crate::watchlist::WatchlistCommand;
 
@@ -104,6 +106,19 @@ pub enum Command {
         #[command(subcommand)]
         cmd: LabelsCommand,
     },
+    /// HD wallets: create, accounts, addresses, UTXOs, send
+    Wallet {
+        /// Read the wallet password from this file instead of asking for it (its first
+        /// line). A regular file must be private to you (mode 0600); `/dev/fd/3` reads it
+        /// from a descriptor, e.g. `3< <(pass show kaspa)`.
+        #[arg(long, global = true, value_name = "PATH")]
+        password_file: Option<std::path::PathBuf>,
+        /// Read the BIP39 passphrase from this file, as --password-file.
+        #[arg(long, global = true, value_name = "PATH")]
+        passphrase_file: Option<std::path::PathBuf>,
+        #[command(subcommand)]
+        cmd: WalletCommand,
+    },
     /// Run, save and explain queries over the address index; needs no node
     #[command(after_help = query::AFTER_HELP)]
     Query {
@@ -112,11 +127,27 @@ pub enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let args = Args::parse();
+    // Before any file is written: the data directory is the user's alone.
+    let protect_problems = x4kas_core::config::protect_data_dir();
+    // The wallet SDK keeps its folder in a global set without synchronization: before
+    // the runtime starts any thread.
+    if matches!(args.command, Command::Wallet { .. }) {
+        x4kas_core::wallet::init_storage()?;
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(args, protect_problems))
+}
+
+async fn run(args: Args, protect_problems: Vec<String>) -> Result<()> {
     // To stderr, never stdout (the command's output); kept until `main` returns.
     let _logs = init_logging(&args);
+    for p in protect_problems {
+        tracing::warn!("data directory permissions: {p}");
+    }
     let url = args.url.as_deref();
     let timeout = Duration::from_secs(args.timeout);
     match args.command {
@@ -128,6 +159,17 @@ async fn main() -> Result<()> {
         Command::Labels { cmd } => labels::run(cmd).await,
         Command::Logs { cmd } => logs::run(cmd).await,
         Command::Query { cmd } => query::run(url, &args.network, cmd).await,
+        Command::Wallet {
+            password_file,
+            passphrase_file,
+            cmd,
+        } => {
+            let files = wallet::SecretFiles {
+                password: password_file,
+                passphrase: passphrase_file,
+            };
+            wallet::run(url, &args.network, cmd, files).await
+        }
     }
 }
 
@@ -181,6 +223,99 @@ fn log_config(args: &Args, settings: &LogSettings) -> LogConfig {
 mod tests {
     use super::*;
     use x4kas_core::config::Retention;
+
+    #[test]
+    fn wallet_commands_parse() {
+        use crate::wallet::{SendArgs, UtxoCommand, WalletCommand};
+        let parse = |argv: &[&str]| {
+            let mut full = vec!["x4kas-cli"];
+            full.extend_from_slice(argv);
+            Args::try_parse_from(full)
+        };
+        let args = parse(&[
+            "wallet",
+            "send",
+            "--wallet",
+            "w",
+            "--account",
+            "1",
+            "kaspa:qq",
+            "1.5",
+            "--to",
+            "kaspa:qr",
+            "2",
+            "--utxo",
+            "ab:0",
+            "--prefer",
+            "--priority",
+            "--yes",
+        ])
+        .unwrap();
+        let Command::Wallet {
+            cmd:
+                WalletCommand::Send(SendArgs {
+                    target,
+                    address,
+                    amount,
+                    more,
+                    utxos,
+                    prefer,
+                    fees,
+                    yes,
+                    ..
+                }),
+            ..
+        } = args.command
+        else {
+            panic!("not a send");
+        };
+        assert_eq!(
+            (target.wallet.as_deref(), target.account.as_deref()),
+            (Some("w"), Some("1"))
+        );
+        assert_eq!(
+            (address.as_str(), amount.as_deref()),
+            ("kaspa:qq", Some("1.5"))
+        );
+        assert_eq!(more, ["kaspa:qr", "2"]);
+        assert_eq!(utxos, ["ab:0"]);
+        assert!(prefer && yes && fees.priority);
+        // --prefer needs --utxo; a fee rate and --priority exclude each other.
+        assert!(parse(&["wallet", "send", "a", "1", "--prefer"]).is_err());
+        assert!(parse(&["wallet", "send", "a", "1", "--priority", "--fee-rate", "2"]).is_err());
+        let args = parse(&["wallet", "utxo", "freeze", "ab:0", "cd:1"]).unwrap();
+        assert!(matches!(
+            args.command,
+            Command::Wallet { cmd: WalletCommand::Utxo { cmd: UtxoCommand::Freeze { ref outpoints, .. } }, .. } if outpoints.len() == 2
+        ));
+        assert!(parse(&["wallet", "utxo", "freeze"]).is_err());
+        // The secret files are the wallet group's, before or after the subcommand.
+        let args = parse(&["wallet", "balance", "--password-file", "/dev/fd/3"]).unwrap();
+        assert!(matches!(
+            args.command,
+            Command::Wallet { password_file: Some(ref p), .. } if p.as_os_str() == "/dev/fd/3"
+        ));
+        assert!(parse(&["wallet", "--passphrase-file", "p", "balance"]).is_ok());
+        assert!(
+            parse(&["wallet", "create", "t", "--discover"]).is_err(),
+            "--discover needs --import"
+        );
+        assert!(parse(&["wallet", "create", "t", "--words", "18"]).is_err());
+        assert!(parse(&["wallet", "address", "rescan", "--depth", "500"]).is_ok());
+        // A payment link may carry the amount; receive takes an amount and a QR flag.
+        assert!(parse(&["wallet", "send", "kaspa:qq?amount=1"]).is_ok());
+        assert!(parse(&["wallet", "receive", "--amount", "2.5", "--qr"]).is_ok());
+        assert!(parse(&["wallet", "backup", "--key", "1"]).is_ok());
+        assert!(parse(&["wallet", "label", "set", "tx", "ab", "Rent"]).is_ok());
+        assert!(parse(&["wallet", "label", "set", "nope", "ab", "x"]).is_err());
+        assert!(parse(&["wallet", "message", "verify", "kaspa:qq", "ab", "hi"]).is_ok());
+        assert!(parse(&["wallet", "pskb", "create", "kaspa:qq", "1", "--usd"]).is_ok());
+        assert!(parse(&["wallet", "pskb", "sign", "-"]).is_ok());
+        assert!(parse(&["wallet", "speed-up", "ab", "--fee-rate", "3"]).is_ok());
+        assert!(parse(&["wallet", "utxo", "freeze", "--address", "kaspa:qq"]).is_ok());
+        assert!(parse(&["wallet", "utxo", "list", "--sort", "largest", "--usd"]).is_ok());
+        assert!(parse(&["wallet", "history", "--csv"]).is_ok());
+    }
 
     #[test]
     fn log_flags_override_the_settings() {

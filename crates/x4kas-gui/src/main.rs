@@ -29,9 +29,26 @@ pub struct Args {
 }
 
 fn main() -> Result<()> {
+    // Never handed on to the integrated terminal's shell (earlier CLIs read a wallet
+    // password from them; a GUI started from a shell that exports one would pass it on).
+    for var in ["X4KAS_WALLET_SECRET", "X4KAS_WALLET_PASSPHRASE"] {
+        // SAFETY: first thing in `main`, before any other thread exists.
+        unsafe { std::env::remove_var(var) };
+    }
     let args = Args::parse();
+    // Before any file is written: the data directory is the user's alone.
+    let protect_problems = x4kas_core::config::protect_data_dir();
     // Kept to the end of `main`: dropping it flushes and stops the log file's writer.
     let _logs = init_logging();
+    for p in protect_problems {
+        tracing::warn!("data directory permissions: {p}");
+    }
+    // The wallet SDK keeps its folder in a global: set it before any thread starts. A
+    // failure turns the wallets off (the registry refuses to list, open or create one,
+    // and the Wallet tab says why) rather than leave the SDK on its default folder.
+    if let Err(e) = x4kas_core::wallet::init_storage() {
+        tracing::error!("wallets unavailable: {e:#}");
+    }
 
     // Built manually (not #[tokio::main]) so the GUI can own the main thread, which
     // must stay outside the runtime context for `RwLock::blocking_*` to work.
@@ -106,6 +123,8 @@ fn relaunch(args: &Args, report: Option<String>) -> Result<()> {
     if let Some(report) = report {
         cmd.args(["--reset-report", &report]);
     }
+    // The new process sets its own private umask and remembers the one it started with.
+    x4kas_core::config::with_launch_umask(&mut cmd);
     cmd.spawn()?;
     Ok(())
 }

@@ -18,7 +18,7 @@ use super::widgets::{
     CARD_GAP, address, block_hash, card_overhead, card_with_header, copy_value,
     direct_node_placeholder, field_label, kv_grid, label_search_popup, modal_window, page_table,
     placeholder, primary_button, request_explorer, request_pane, section_title, table_row_height,
-    transaction_id,
+    table_rows, transaction_id,
 };
 use x4kas_core::app::{App, ChainPhase, ExportOrigin};
 use x4kas_core::config::IndexSettings;
@@ -2036,7 +2036,7 @@ impl QueryTab {
                     }
                 })
                 .body(|body| {
-                    body.rows(row_height, n, |mut row| {
+                    table_rows(body, row_height, n, |row| {
                         let shown = row.index();
                         let cells = &result.rows[order[shown]];
                         row.col(|ui| {

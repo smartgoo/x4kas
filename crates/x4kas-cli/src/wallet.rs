@@ -961,8 +961,9 @@ async fn run_in(s: &Session, cmd: WalletCommand) -> Result<()> {
         }
         WalletCommand::Passwd { wallet } => {
             let file = s.pick(Some(&wallet)).await?;
-            let old = rpassword::prompt_password(format!("Current password for `{file}`: "))?;
-            let old = Secret::from(old);
+            // The current one from `--password-file` when given, as every other command;
+            // the new one is always typed.
+            let old = password_from_file_or_prompt(&format!("Current password for `{file}`: "))?;
             s.reg.open(&file, old.clone()).await?;
             let new = new_password(false)?;
             s.reg.change_secret(&file, old, new).await?;

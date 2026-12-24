@@ -28,7 +28,8 @@ pub fn verify(address: &str, message: &str, signature: &str) -> Result<bool> {
     }
     let key = XOnlyPublicKey::from_slice(&address.payload).map_err(|e| anyhow!("{e}"))?;
     let signature = signature.trim();
-    if !signature.len().is_multiple_of(2) {
+    // ASCII only before slicing by byte: a multi-byte character would be cut in half.
+    if !signature.len().is_multiple_of(2) || !signature.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("the signature isn't hex");
     }
     let bytes = (0..signature.len())
@@ -58,5 +59,9 @@ mod tests {
         assert!(!verify(&address, "hello kaspa!", &sig).unwrap());
         assert!(verify(&address, "hello kaspa", "zz").is_err());
         assert!(verify("kaspa:nope", "x", &sig).is_err());
+        // Text that isn't ASCII is refused, not sliced inside a character.
+        for bad in ["a€", "ab…c", "é", "+1"] {
+            assert!(verify(&address, "hello kaspa", bad).is_err(), "{bad}");
+        }
     }
 }

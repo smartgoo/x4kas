@@ -13,7 +13,7 @@ use super::service::{CreateWallet, SendDraft, SendResult, WalletRegistry, friend
 use super::state::*;
 use super::{Secret, generate_mnemonic};
 use crate::app::App;
-use crate::format::redact_addresses;
+use crate::format::redact;
 
 pub enum WalletCommand {
     /// List the wallet files again.
@@ -309,6 +309,9 @@ impl WalletCommand {
 pub struct PanicCleanup {
     kind: &'static str,
     file: Option<String>,
+    /// The request's tag (`WalletCommand::Tagged`), put on the failure notice so the
+    /// dialog waiting for it stops waiting.
+    request: Option<u64>,
     answer: Awaited,
 }
 
@@ -334,7 +337,12 @@ enum Awaited {
 impl WalletCommand {
     pub fn panic_cleanup(&self) -> PanicCleanup {
         let answer = match self {
-            WalletCommand::Tagged { command, .. } => return command.panic_cleanup(),
+            WalletCommand::Tagged { request, command } => {
+                return PanicCleanup {
+                    request: Some(*request),
+                    ..command.panic_cleanup()
+                };
+            }
             WalletCommand::Send { draft, .. } => Awaited::Send(draft.account.clone()),
             WalletCommand::Estimate { draft, .. } => Awaited::Estimate(draft.account.clone()),
             WalletCommand::SpeedUp { .. } => Awaited::SpeedUp,
@@ -355,6 +363,7 @@ impl WalletCommand {
         PanicCleanup {
             kind: self.kind(),
             file: self.file().map(str::to_string),
+            request: None,
             answer,
         }
     }
@@ -371,10 +380,12 @@ impl PanicCleanup {
     pub fn apply(&self, w: &mut WalletsState) {
         const FAILED: &str = "the request failed unexpectedly; see the log";
         let kind = self.kind;
-        w.push_notice(WalletNotice::new(
+        let mut notice = WalletNotice::new(
             NoticeLevel::Failed,
             format!("The wallet request ({kind}) failed unexpectedly; see the log"),
-        ));
+        );
+        notice.request = self.request;
+        w.push_notice(notice);
         let key = self.file.as_deref().unwrap_or(NO_FILE);
         w.busy.remove(key);
         match &self.answer {
@@ -533,7 +544,7 @@ impl Report<'_> {
     async fn fail(&self, what: &str, e: anyhow::Error) {
         // The error may quote an address (a destination on the wrong network): only
         // the debug line keeps it.
-        tracing::warn!("wallet: {what}: {}", redact_addresses(&format!("{e:#}")));
+        tracing::warn!("wallet: {what}: {}", redact(&format!("{e:#}")));
         tracing::debug!("wallet: {what}: {e:#}");
         self.push(
             NoticeLevel::Failed,
@@ -549,7 +560,7 @@ impl Report<'_> {
 
 async fn pskb_outcome(app: &Arc<RwLock<App>>, request: u64, result: anyhow::Result<PskbDone>) {
     if let Err(e) = &result {
-        tracing::warn!("wallet PSKB: {}", redact_addresses(&format!("{e:#}")));
+        tracing::warn!("wallet PSKB: {}", redact(&format!("{e:#}")));
         tracing::debug!("wallet PSKB: {e:#}");
     }
     let mut a = app.write().await;
@@ -891,11 +902,7 @@ pub async fn run(
                     amount,
                 },
                 Err(e) => {
-                    tracing::warn!(
-                        file,
-                        "wallet send failed: {}",
-                        redact_addresses(&format!("{e:#}"))
-                    );
+                    tracing::warn!(file, "wallet send failed: {}", redact(&format!("{e:#}")));
                     tracing::debug!(file, "wallet send failed: {e:#}");
                     SendStatus::Failed(friendly_error(&format!("{e:#}")))
                 }
@@ -1164,7 +1171,7 @@ pub async fn run(
                             tracing::warn!(
                                 file,
                                 "wallet speed-up failed: {}",
-                                redact_addresses(&format!("{e:#}"))
+                                redact(&format!("{e:#}"))
                             );
                             tracing::debug!(file, "wallet speed-up failed: {e:#}");
                         }
@@ -1227,6 +1234,24 @@ mod tests {
             w.send[&("v".to_string(), "a".to_string())],
             SendStatus::Sending { submitted: 1 }
         );
+    }
+
+    #[test]
+    fn a_panicked_tagged_request_answers_its_dialog() {
+        let cmd = WalletCommand::Tagged {
+            request: 42,
+            command: Box::new(WalletCommand::Close("w".into())),
+        };
+        let mut w = WalletsState::default();
+        cmd.panic_cleanup().apply(&mut w);
+        let notice = w.notices.last().unwrap();
+        assert_eq!(notice.level, NoticeLevel::Failed);
+        assert_eq!(notice.request, Some(42));
+        // An untagged one answers no dialog.
+        WalletCommand::Close("w".into())
+            .panic_cleanup()
+            .apply(&mut w);
+        assert_eq!(w.notices.last().unwrap().request, None);
     }
 
     #[test]

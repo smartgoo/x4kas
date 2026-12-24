@@ -43,7 +43,9 @@ fn main() -> Result<()> {
     for p in protect_problems {
         tracing::warn!("data directory permissions: {p}");
     }
-    // The wallet SDK keeps its folder in a global: set it before any thread starts.
+    // The wallet SDK keeps its folder in a global: set it before any thread starts. A
+    // failure turns the wallets off (the registry refuses to list, open or create one,
+    // and the Wallet tab says why) rather than leave the SDK on its default folder.
     if let Err(e) = x4kas_core::wallet::init_storage() {
         tracing::error!("wallets unavailable: {e:#}");
     }
@@ -121,6 +123,8 @@ fn relaunch(args: &Args, report: Option<String>) -> Result<()> {
     if let Some(report) = report {
         cmd.args(["--reset-report", &report]);
     }
+    // The new process sets its own private umask and remembers the one it started with.
+    x4kas_core::config::with_launch_umask(&mut cmd);
     cmd.spawn()?;
     Ok(())
 }

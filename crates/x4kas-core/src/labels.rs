@@ -553,6 +553,11 @@ impl LabelBook {
         }
     }
 
+    /// Whether the open wallets' labels are already `labels`.
+    pub fn wallet_is(&self, labels: &BTreeMap<String, String>) -> bool {
+        *labels == self.wallet
+    }
+
     /// The open wallets' addresses and their names. Returns whether anything changed,
     /// so callers can skip republishing the book.
     pub fn set_wallet(&mut self, labels: BTreeMap<String, String>) -> bool {

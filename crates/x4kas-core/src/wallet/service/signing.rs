@@ -253,7 +253,7 @@ impl WalletRegistry {
                 submitted = txids.len(),
                 total,
                 "PSKB broadcast stopped: {}",
-                crate::format::redact_addresses(e)
+                crate::format::redact(e)
             ),
         }
         let paid = summary

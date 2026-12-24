@@ -2,7 +2,7 @@
 //! each account has frozen, which automatic selection never spends. Not secret, and
 //! only x4kas knows it: another wallet opening the same file spends frozen coins.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -98,8 +98,15 @@ pub const FROZEN_SPENT_LISTS: u32 = 3;
 
 /// An account's frozen outpoints a synced node's UTXO list lacked: when each first
 /// went missing and on how many lists since. One that shows up again starts over.
+///
+/// Only an outpoint a node's list held at some point while the wallet was open
+/// (`seen`) can go missing: the coin file is one per wallet file, and an account has
+/// the same id on every network, so the outpoints frozen on mainnet are in the set
+/// while the wallet is open on a testnet, whose node never had them. Those keep their
+/// marks (as does a coin spent while the wallet was closed, which costs nothing).
 #[derive(Debug, Default)]
 pub struct FrozenWatch {
+    seen: HashSet<Outpoint>,
     missing: HashMap<Outpoint, (Instant, u32)>,
 }
 
@@ -107,7 +114,8 @@ impl FrozenWatch {
     /// Note a UTXO list from a node: `synced` whether the node was synced when it gave
     /// it, `present` the outpoints it held. Returns the frozen outpoints now taken as
     /// spent (missing on `FROZEN_SPENT_LISTS` synced lists over `FROZEN_SPENT_AFTER`).
-    /// A list from a node not synced proves nothing and starts every count over.
+    /// A list from a node not synced proves nothing and starts every count over, and an
+    /// outpoint no list ever held is never taken as spent.
     pub fn observe(
         &mut self,
         frozen: &BTreeSet<Outpoint>,
@@ -115,6 +123,8 @@ impl FrozenWatch {
         synced: bool,
         now: Instant,
     ) -> Vec<Outpoint> {
+        self.seen.retain(|o| frozen.contains(o));
+        self.seen.extend(frozen.intersection(present).cloned());
         if !synced {
             self.missing.clear();
             return Vec::new();
@@ -123,6 +133,9 @@ impl FrozenWatch {
             .retain(|o, _| frozen.contains(o) && !present.contains(o));
         let mut spent = Vec::new();
         for o in frozen.difference(present) {
+            if !self.seen.contains(o) {
+                continue;
+            }
             let (since, lists) = self.missing.entry(o.clone()).or_insert((now, 0));
             *lists += 1;
             if *lists >= FROZEN_SPENT_LISTS && now.duration_since(*since) >= FROZEN_SPENT_AFTER {
@@ -131,6 +144,7 @@ impl FrozenWatch {
         }
         for o in &spent {
             self.missing.remove(o);
+            self.seen.remove(o);
         }
         spent
     }
@@ -179,28 +193,54 @@ mod tests {
         let frozen: BTreeSet<Outpoint> = [op(0), op(1)].into_iter().collect();
         let present: BTreeSet<Outpoint> = [op(1)].into_iter().collect();
         let t0 = Instant::now();
-        let mut w = FrozenWatch::default();
+        // A watch that saw both coins on a node's list, as one does while they are unspent.
+        let watching = || {
+            let mut w = FrozenWatch::default();
+            assert!(w.observe(&frozen, &frozen, true, t0).is_empty());
+            w
+        };
+        let mut w = watching();
         // Many lists in quick succession, as a reconnect's refreshes give, never thaw.
         for i in 0..10 {
             let now = t0 + Duration::from_millis(i * 100);
             assert!(w.observe(&frozen, &present, true, now).is_empty());
         }
         // A long absence with too few lists doesn't either.
-        let mut w = FrozenWatch::default();
+        let mut w = watching();
         assert!(w.observe(&frozen, &present, true, t0).is_empty());
         let late = t0 + FROZEN_SPENT_AFTER * 2;
         assert!(w.observe(&frozen, &present, true, late).is_empty());
         assert_eq!(w.observe(&frozen, &present, true, late), vec![op(0)]);
         // A node not synced starts over, and so does a list holding it again.
-        let mut w = FrozenWatch::default();
+        let mut w = watching();
         w.observe(&frozen, &present, true, t0);
         w.observe(&frozen, &present, true, t0);
         w.observe(&frozen, &present, false, late);
         assert!(w.observe(&frozen, &present, true, late).is_empty());
-        let mut w = FrozenWatch::default();
+        let mut w = watching();
         w.observe(&frozen, &present, true, t0);
         w.observe(&frozen, &present, true, t0);
         w.observe(&frozen, &frozen, true, late);
         assert!(w.observe(&frozen, &present, true, late).is_empty());
+    }
+
+    #[test]
+    fn a_frozen_coin_no_list_ever_held_keeps_its_mark() {
+        // Frozen on another network: this node never had it, however long it is asked.
+        let frozen: BTreeSet<Outpoint> = [op(0), op(1)].into_iter().collect();
+        let present: BTreeSet<Outpoint> = [op(1)].into_iter().collect();
+        let t0 = Instant::now();
+        let mut w = FrozenWatch::default();
+        for i in 0..6 {
+            let now = t0 + FROZEN_SPENT_AFTER * i;
+            assert!(w.observe(&frozen, &present, true, now).is_empty());
+        }
+        // The one it did hold goes once it is missing long enough.
+        let none = BTreeSet::new();
+        let late = t0 + FROZEN_SPENT_AFTER * 10;
+        assert!(w.observe(&frozen, &none, true, late).is_empty());
+        assert!(w.observe(&frozen, &none, true, late).is_empty());
+        let later = late + FROZEN_SPENT_AFTER;
+        assert_eq!(w.observe(&frozen, &none, true, later), vec![op(1)]);
     }
 }

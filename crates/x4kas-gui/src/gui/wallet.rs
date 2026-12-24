@@ -115,9 +115,22 @@ fn kas(sompi: u64) -> String {
     format_kas_exact(sompi)
 }
 
-/// The coin's unit on the GUI's network: `KAS`, or `TKAS` on a testnet.
+/// The network the Wallet tab's amounts and addresses are of: the open wallets' own
+/// (they all share one: a target on another network closes them), which holds while
+/// the app is disconnected or the node's info hasn't arrived, when
+/// `App::network_name` falls back to mainnet.
+fn wallet_network(app: &App) -> String {
+    app.wallets
+        .open
+        .values()
+        .next()
+        .map(|w| w.network.clone())
+        .unwrap_or_else(|| app.network_name())
+}
+
+/// The coin's unit on the wallets' network: `KAS`, or `TKAS` on a testnet.
 fn unit(app: &App) -> &'static str {
-    kas_unit(&app.network_name())
+    kas_unit(&wallet_network(app))
 }
 
 /// An amount with its unit: `1,234.5 TKAS`.
@@ -280,6 +293,8 @@ struct SendForm {
     open_advanced: Option<bool>,
     /// The draft last sent for an estimate, and for which wallet.
     estimated: Option<(String, SendDraft)>,
+    /// The form (`form_key`) as it was when that estimate was asked for.
+    estimated_form: String,
     /// When the form last changed (egui time).
     changed_at: f64,
 }
@@ -3418,7 +3433,7 @@ impl WalletTab {
                                 "Type the amounts in dollars: converted at CoinGecko's price, \
                                  which moves until you send",
                             )
-                            .on_disabled_hover_text(if is_mainnet(&app.network_name()) {
+                            .on_disabled_hover_text(if is_mainnet(&wallet_network(app)) {
                                 "Waiting for the market price"
                             } else {
                                 "A test network's coin has no price"
@@ -3432,20 +3447,20 @@ impl WalletTab {
                                 if typed.is_empty() {
                                     continue;
                                 }
+                                // Each read as the form reads it in that unit (`$20`,
+                                // `1,000`), so nothing it took as dollars stays behind.
                                 let converted = if self.send.usd {
                                     parse_send_amount(typed, AmountUnit::Kas)
                                         .ok()
                                         .map(|s| format!("{:.2}", sompi_to_usd(s, price)))
                                 } else {
-                                    typed
-                                        .parse::<f64>()
+                                    parse_send_amount(typed, AmountUnit::Usd(Some(price)))
                                         .ok()
-                                        .and_then(|v| x4kas_core::format::usd_to_sompi(v, price))
                                         .map(kas)
                                 };
-                                if let Some(c) = converted {
-                                    *amount = c;
-                                }
+                                // One that doesn't convert is cleared: the same digits
+                                // must never be read in the other unit.
+                                *amount = converted.unwrap_or_default();
                             }
                         }
                     });
@@ -3622,12 +3637,25 @@ impl WalletTab {
         if before != after {
             self.send.changed_at = now;
         }
+        // A send's outcome stays until the user edits the form. The draft also changes
+        // by itself (the USD price under "Amounts in USD", the node's fee estimate under
+        // a fee level), and an estimate for that would put a fresh preview with "Review
+        // and send…" over "Sent", for a payment that already went out.
+        let settled = after == self.send.estimated_form
+            && self.send.estimated.as_ref().is_some_and(|(f, _)| f == file)
+            && matches!(
+                app.wallets.send.get(&status_key),
+                Some(
+                    SendStatus::Sent { .. } | SendStatus::PartlySent { .. } | SendStatus::Failed(_)
+                )
+            );
         if let Some(d) = &draft {
-            let stale = self
-                .send
-                .estimated
-                .as_ref()
-                .is_none_or(|(f, e)| f != file || e != d);
+            let stale = !settled
+                && self
+                    .send
+                    .estimated
+                    .as_ref()
+                    .is_none_or(|(f, e)| f != file || e != d);
             let sending = matches!(
                 app.wallets.send.get(&status_key),
                 Some(SendStatus::Sending { .. })
@@ -3635,6 +3663,7 @@ impl WalletTab {
             if stale && !sending && now - self.send.changed_at > ESTIMATE_DEBOUNCE {
                 self.estimate_generation += 1;
                 self.send.estimated = Some((file.to_string(), d.clone()));
+                self.send.estimated_form = after.clone();
                 send(
                     cmd_tx,
                     WalletCommand::Estimate {
@@ -3661,12 +3690,13 @@ impl WalletTab {
             for e in &errors.general {
                 ui.label(RichText::new(e).color(theme::ERROR));
             }
-            let fresh = draft.as_ref().is_some_and(|d| {
-                self.send
-                    .estimated
-                    .as_ref()
-                    .is_some_and(|(f, e)| f == file && e == d)
-            });
+            let fresh = settled
+                || draft.as_ref().is_some_and(|d| {
+                    self.send
+                        .estimated
+                        .as_ref()
+                        .is_some_and(|(f, e)| f == file && e == d)
+                });
             // A preview counts only for the very draft it was made for (it carries it):
             // never one that answers an earlier draft while the new estimate is on its way.
             let current = draft.is_some() && fresh;
@@ -4461,7 +4491,7 @@ impl WalletTab {
                 let f = &mut self.message;
                 ui.add(
                     TextEdit::singleline(&mut f.verify_address)
-                        .hint_text(format!("{}… address", address_prefix(&app.network_name())))
+                        .hint_text(format!("{}… address", address_prefix(&wallet_network(app))))
                         .desired_width(f32::INFINITY),
                 );
                 ui.add(
@@ -5939,7 +5969,12 @@ impl WalletTab {
                         .clicked()
                         || (name_enter && ok)
                     {
-                        if !w.import {
+                        // A phrase already shown stays (the user may have written it
+                        // down before going Back to fix the name), unless the other
+                        // length was picked.
+                        let shown = w.mnemonic.0.split_whitespace().count();
+                        if !w.import && shown != w.words as usize {
+                            zeroize_string(&mut w.mnemonic.0);
                             send(
                                 cmd_tx,
                                 WalletCommand::GenerateMnemonic {
@@ -6551,7 +6586,7 @@ fn needs_passphrase(app: &App, file: &str, a: &AccountView) -> bool {
 /// The market price, while there is one and the coin trades (mainnet KAS only: a
 /// testnet's coin is worth nothing, so no dollar figure is shown for it).
 fn price(app: &App) -> Option<f64> {
-    if !is_mainnet(&app.network_name()) {
+    if !is_mainnet(&wallet_network(app)) {
         return None;
     }
     app.market_data

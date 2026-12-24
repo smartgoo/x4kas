@@ -369,9 +369,22 @@ impl GuiApp {
             || self.dialogs.any_open()
             || app.sankey.open
             || app.address.flows.open
-            || self.query.modal_open()
+            || self.tab_modal(app, Tab::Query)
             || self.settings.modal_open()
-            || self.wallet.modal_open()
+            || self.tab_modal(app, Tab::Wallet)
+    }
+
+    /// Whether `tab`'s own dialog (the Query tab's save dialog, a Wallet tab dialog) is
+    /// on show: only while that tab is drawn. One left open on a tab that isn't (another
+    /// tab or a page is up) isn't on screen, and must not take Esc and the shortcuts.
+    fn tab_modal(&self, app: &App, tab: Tab) -> bool {
+        self.page.is_none()
+            && app.active_tab == tab
+            && match tab {
+                Tab::Query => self.query.modal_open(),
+                Tab::Wallet => self.wallet.modal_open(),
+                _ => false,
+            }
     }
 
     /// What this frame's Esc closes, if anything.
@@ -389,9 +402,9 @@ impl GuiApp {
             Some(EscTarget::Sankey)
         } else if app.address.flows.open {
             Some(EscTarget::Flows)
-        } else if self.query.modal_open() {
+        } else if self.tab_modal(app, Tab::Query) {
             Some(EscTarget::QueryDialog)
-        } else if self.wallet.modal_open() {
+        } else if self.tab_modal(app, Tab::Wallet) {
             Some(EscTarget::WalletDialog)
         } else if self.page == Some(Page::Settings) && self.settings.modal_open() {
             Some(EscTarget::SettingsDialog)

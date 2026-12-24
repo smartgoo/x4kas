@@ -506,11 +506,12 @@ pub fn clean_text(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// `text` with every Kaspa address cut to its prefix and first four characters, for a
-/// log line at `warn` or above: an error may quote the address it was about (a
-/// destination on the wrong network, an output outside the account), and addresses are
-/// logged only at `debug`/`trace`.
-pub fn redact_addresses(text: &str) -> String {
+/// `text` with every Kaspa address cut to its prefix and first four characters and
+/// every transaction or block id (64 hex digits) replaced by `<id>`, for a log line at
+/// `warn` or above: an error may quote the address it was about (a destination on the
+/// wrong network, an output outside the account) or the transaction a node refused,
+/// and both are logged only at `debug`/`trace`.
+pub fn redact(text: &str) -> String {
     const PREFIXES: [&str; 4] = ["kaspatest:", "kaspasim:", "kaspadev:", "kaspa:"];
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -528,6 +529,19 @@ pub fn redact_addresses(text: &str) -> String {
                     continue 'scan;
                 }
             }
+        }
+        let hex = rest
+            .find(|c: char| !c.is_ascii_hexdigit())
+            .unwrap_or(rest.len());
+        let word_start = !out.chars().next_back().is_some_and(char::is_alphanumeric);
+        let word_end = !rest[hex..]
+            .chars()
+            .next()
+            .is_some_and(char::is_alphanumeric);
+        if hex == 64 && word_start && word_end {
+            out.push_str("<id>");
+            rest = &rest[hex..];
+            continue;
         }
         let c = rest.chars().next().unwrap();
         out.push(c);
@@ -848,17 +862,34 @@ mod tests {
     }
 
     #[test]
-    fn redact_addresses_keeps_only_a_prefix() {
+    fn redact_cuts_ids() {
+        let id = "ab12".repeat(16);
+        assert_eq!(
+            redact(&format!(
+                "transaction {id} is already in the mempool ({id}:0)"
+            )),
+            "transaction <id> is already in the mempool (<id>:0)"
+        );
+        // Shorter and longer runs, and hex inside a word, aren't ids.
+        let short = "ab".repeat(31);
+        let long = "ab".repeat(33);
+        assert_eq!(redact(&short), short);
+        assert_eq!(redact(&long), long);
+        assert_eq!(redact(&format!("x{id}")), format!("x{id}"));
+    }
+
+    #[test]
+    fn redact_keeps_only_a_prefix() {
         let a = format!("kaspa:{}", "q".repeat(61));
         let t = format!("kaspatest:{}", "p".repeat(63));
         assert_eq!(
-            redact_addresses(&format!(
+            redact(&format!(
                 "{a} is a kaspa address, but the wallet is on testnet-10 ({t})"
             )),
             "kaspa:qqqq… is a kaspa address, but the wallet is on testnet-10 (kaspatest:pppp…)"
         );
         // Plain words and short tokens are left alone.
-        assert_eq!(redact_addresses("the kaspa: network"), "the kaspa: network");
-        assert_eq!(redact_addresses("no address here"), "no address here");
+        assert_eq!(redact("the kaspa: network"), "the kaspa: network");
+        assert_eq!(redact("no address here"), "no address here");
     }
 }

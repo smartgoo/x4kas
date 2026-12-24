@@ -25,8 +25,10 @@ pub struct WalletMeta {
     pub backed_up: BTreeMap<String, u64>,
     #[serde(default)]
     pub labels: WalletLabels,
-    /// Since when (ms) `paid` has been kept: it is seeded once from the wallet's history
-    /// when first missing.
+    /// Written by earlier builds, which seeded `paid` once from the wallet's history
+    /// when this was missing. Nothing reads it now: the marker was plain text, so
+    /// removing it made the next open trust forged history records. `paid` only ever
+    /// grows from the wallet's own sends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paid_since: Option<u64>,
     /// Addresses the wallet paid, each with its seal (hex).

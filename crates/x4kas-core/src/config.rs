@@ -22,13 +22,51 @@ pub fn protect_data_dir() -> Vec<String> {
     #[cfg(unix)]
     {
         // SAFETY: umask only swaps the process's file mode mask.
-        unsafe { libc::umask(0o077) };
+        let before = unsafe { libc::umask(0o077) };
+        let _ = LAUNCH_UMASK.set(before as u32);
         restrict_tree(&data_dir())
     }
     #[cfg(not(unix))]
     {
         Vec::new()
     }
+}
+
+/// The umask the process was started with, before [`protect_data_dir`] replaced it.
+#[cfg(unix)]
+static LAUNCH_UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// The umask the user launched the app with, for the programs it starts for them (the
+/// integrated terminal's shell): the private one `protect_data_dir` sets is for the
+/// app's own files, and a shell that inherited it would make everything the user
+/// creates there owner-only. `None` before `protect_data_dir`, and off Unix.
+pub fn launch_umask() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        LAUNCH_UMASK.get().copied()
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Have `command`'s process start with the umask the app was launched with
+/// ([`launch_umask`]), not the private one the app runs with.
+pub fn with_launch_umask(command: &mut std::process::Command) {
+    #[cfg(unix)]
+    if let Some(mask) = launch_umask() {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: umask is async-signal-safe and only swaps the child's file mode mask.
+        unsafe {
+            command.pre_exec(move || {
+                libc::umask(mask as libc::mode_t);
+                Ok(())
+            })
+        };
+    }
+    #[cfg(not(unix))]
+    let _ = command;
 }
 
 /// Create `dir` as 0700 if missing, and take group and other access off it and
@@ -87,7 +125,10 @@ pub fn open_folder(path: &Path) -> std::io::Result<()> {
     } else {
         "xdg-open"
     };
-    std::process::Command::new(program).arg(path).spawn()?;
+    let mut command = std::process::Command::new(program);
+    command.arg(path);
+    with_launch_umask(&mut command);
+    command.spawn()?;
     Ok(())
 }
 
@@ -333,8 +374,9 @@ impl ConnectionSettings {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&path, toml::to_string_pretty(&this)?)?;
-        Ok(())
+        // As every settings file: under its lock, replaced by a rename.
+        let _lock = lock_exclusive(&path.with_extension("toml.lock"))?;
+        write_replacing(&path, &toml::to_string_pretty(&this)?)
     }
 }
 

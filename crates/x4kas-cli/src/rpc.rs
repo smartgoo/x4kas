@@ -84,10 +84,10 @@ fn method_command(m: &'static RpcMethod) -> Command {
 /// A positional argument. A list parameter in the last position also takes its items as
 /// separate words (`get_balances_by_addresses kaspa:a kaspa:b`).
 fn param_arg(p: &'static RpcParam, is_last: bool) -> Arg {
-    let is_list = matches!(p.kind, ParamKind::Addresses | ParamKind::Numbers);
+    let is_list = p.kind.is_list();
     let help = match p.kind {
         ParamKind::Choice(opts) => format!("one of: {}", opts.join(", ")),
-        ParamKind::Addresses | ParamKind::Numbers => format!("{} (comma-separated)", p.kind.hint()),
+        kind if kind.is_list() => format!("{} (comma-separated)", p.kind.hint()),
         kind => kind.hint().to_string(),
     };
     let mut arg = Arg::new(p.name)

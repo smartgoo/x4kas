@@ -18,8 +18,9 @@ use crate::emission;
 use crate::format::sompi_to_kas;
 use crate::logging::{ErrorLog, log_error_change};
 use crate::rpc::methods::{
-    self, parse_address, parse_addresses, parse_bool, parse_hash, parse_opt_u64,
-    parse_subnetwork_id, parse_u64, parse_u64_list, parse_verbosity,
+    self, parse_accepting_block, parse_address, parse_addresses, parse_bool, parse_cursor,
+    parse_hash, parse_hashes, parse_opt_u64, parse_opt_usize, parse_scripts, parse_subnetwork_id,
+    parse_u64, parse_u64_list, parse_verbosity,
 };
 
 pub struct RpcManager {
@@ -584,6 +585,35 @@ impl RpcManager {
             "get_utxo_return_address" => to_json(&json!({
                 "returnAddress": c
                     .get_utxo_return_address(parse_hash(arg(0))?, parse_u64(arg(1))?)
+                    .await?
+            }))?,
+            "get_utxos_by_addresses_v2" => to_json(
+                &c.get_utxos_by_addresses_v2(
+                    parse_addresses(arg(0))?,
+                    parse_opt_u64(arg(1))?,
+                    parse_opt_u64(arg(2))?,
+                    parse_cursor(arg(4))?,
+                    parse_opt_usize(arg(3))?,
+                )
+                .await?,
+            )?,
+            "get_utxos_by_covenant_ids" => to_json(
+                &c.get_utxos_by_covenant_ids(
+                    parse_hashes(arg(0))?,
+                    parse_scripts(arg(1))?,
+                    parse_opt_u64(arg(2))?,
+                    parse_opt_u64(arg(3))?,
+                    parse_cursor(arg(5))?,
+                    parse_opt_usize(arg(4))?,
+                )
+                .await?,
+            )?,
+            "get_transactions_by_accepting_block" => to_json(&json!({
+                "transactions": c
+                    .get_transactions_by_accepting_block(
+                        parse_accepting_block(arg(0))?,
+                        parse_hashes(arg(1))?,
+                    )
                     .await?
             }))?,
             _ => anyhow::bail!("No handler for RPC method '{}'", method),

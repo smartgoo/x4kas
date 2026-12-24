@@ -19,6 +19,7 @@ Notable changes to x4kas. The format follows [Keep a Changelog](https://keepacha
 ### Changed
 
 - Built on rusty-kaspa v2.3.0.
+- Three RPC methods from kaspad v2.3.0: UTXOs by address with paging, UTXOs by covenant id, and transactions by accepting block.
 
 ### Fixed
 

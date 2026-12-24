@@ -2,7 +2,11 @@
 //! parameters, plus parsing helpers for the string arguments entered in the UI.
 
 use anyhow::{Result, anyhow, bail};
-use kaspa_rpc_core::{RpcAddress, RpcDataVerbosityLevel, RpcHash, RpcSubnetworkId};
+use kaspa_rpc_core::{
+    RpcAcceptingBlock, RpcAddress, RpcDataVerbosityLevel, RpcHash, RpcScriptPublicKey,
+    RpcSubnetworkId,
+};
+use serde::de::DeserializeOwned;
 use std::str::FromStr;
 
 /// How a parameter is entered and validated.
@@ -10,6 +14,8 @@ use std::str::FromStr;
 pub enum ParamKind {
     /// 64-character hex block hash or transaction id.
     Hash,
+    /// Hashes separated by commas or whitespace.
+    Hashes,
     Address,
     /// Addresses separated by commas or whitespace.
     Addresses,
@@ -26,6 +32,7 @@ impl ParamKind {
     pub fn hint(&self) -> &'static str {
         match self {
             ParamKind::Hash => "64-char hex hash",
+            ParamKind::Hashes => "hash, hash",
             ParamKind::Address => "kaspa:…",
             ParamKind::Addresses => "kaspa:…, kaspa:…",
             ParamKind::Number => "number",
@@ -34,6 +41,15 @@ impl ParamKind {
             ParamKind::Text => "text",
             ParamKind::Choice(_) => "choice",
         }
+    }
+
+    /// Whether the value is a list of items (comma-separated; as the last parameter the
+    /// CLI also takes the items as separate words).
+    pub fn is_list(&self) -> bool {
+        matches!(
+            self,
+            ParamKind::Hashes | ParamKind::Addresses | ParamKind::Numbers
+        )
     }
 }
 
@@ -71,10 +87,7 @@ impl RpcMethod {
     /// argument or too many arguments. If the last parameter is a list, extra arguments
     /// are folded into it (so `cmd 1 2 3` works).
     pub fn resolve_args(&self, args: &[String]) -> Result<Vec<String>> {
-        let last_is_list = self
-            .params
-            .last()
-            .is_some_and(|p| matches!(p.kind, ParamKind::Addresses | ParamKind::Numbers));
+        let last_is_list = self.params.last().is_some_and(|p| p.kind.is_list());
         if last_is_list && args.len() > self.params.len() {
             let (head, tail) = args.split_at(self.params.len() - 1);
             let mut merged = head.to_vec();
@@ -117,6 +130,7 @@ impl RpcMethod {
             }
             match p.kind {
                 ParamKind::Hash => parse_hash(a).map(drop),
+                ParamKind::Hashes => parse_hashes(a).map(drop),
                 ParamKind::Address => parse_address(a).map(drop),
                 ParamKind::Addresses => parse_addresses(a).map(drop),
                 ParamKind::Number => parse_u64(a).map(drop),
@@ -319,6 +333,37 @@ pub const RPC_METHODS: &[RpcMethod] = &[
             req("accepting_block_daa_score", ParamKind::Number),
         ],
     ),
+    method(
+        "get_utxos_by_addresses_v2",
+        "Get a page of UTXOs for addresses, by DAA score range (needs --utxoindex, kaspad v2.3.0)",
+        &[
+            req("addresses", ParamKind::Addresses),
+            opt("from_daa_score", ParamKind::Number, ""),
+            opt("to_daa_score", ParamKind::Number, ""),
+            opt("limit", ParamKind::Number, ""),
+            opt("cursor", ParamKind::Text, ""),
+        ],
+    ),
+    method(
+        "get_utxos_by_covenant_ids",
+        "Get a page of UTXOs for covenant ids (needs --utxoindex --covenant-index, kaspad v2.3.0)",
+        &[
+            req("covenant_ids", ParamKind::Hashes),
+            opt("addresses", ParamKind::Addresses, ""),
+            opt("from_daa_score", ParamKind::Number, ""),
+            opt("to_daa_score", ParamKind::Number, ""),
+            opt("budget", ParamKind::Number, ""),
+            opt("cursor", ParamKind::Text, ""),
+        ],
+    ),
+    method(
+        "get_transactions_by_accepting_block",
+        "Get transactions with their inputs by accepting block: its hash or DAA score (kaspad v2.3.0)",
+        &[
+            req("accepting_block", ParamKind::Text),
+            req("transaction_ids", ParamKind::Hashes),
+        ],
+    ),
 ];
 
 pub fn find(name: &str) -> Option<&'static RpcMethod> {
@@ -329,6 +374,53 @@ pub fn find(name: &str) -> Option<&'static RpcMethod> {
 
 pub fn parse_hash(s: &str) -> Result<RpcHash> {
     RpcHash::from_str(s.trim()).map_err(|e| anyhow!("invalid hash '{}': {}", s, e))
+}
+
+pub fn parse_hashes(s: &str) -> Result<Vec<RpcHash>> {
+    let list: Vec<_> = split_list(s).map(parse_hash).collect::<Result<_>>()?;
+    if list.is_empty() {
+        bail!("at least one hash is required");
+    }
+    Ok(list)
+}
+
+/// An accepting block: a 64-character hex hash, else its DAA score.
+pub fn parse_accepting_block(s: &str) -> Result<RpcAcceptingBlock> {
+    let s = s.trim();
+    if s.len() == 64 {
+        return parse_hash(s).map(RpcAcceptingBlock::Hash);
+    }
+    parse_u64(s).map(RpcAcceptingBlock::DaaScore).map_err(|_| {
+        anyhow!(
+            "invalid accepting block '{}': a block hash or a DAA score",
+            s
+        )
+    })
+}
+
+/// The script public keys of a list of addresses; none for an empty list.
+pub fn parse_scripts(s: &str) -> Result<Vec<RpcScriptPublicKey>> {
+    split_list(s)
+        .map(|a| parse_address(a).map(|a| kaspa_txscript::pay_to_address_script(&a)))
+        .collect()
+}
+
+/// A paging cursor: the `nextCursor` object of the previous response, as JSON.
+pub fn parse_cursor<T: DeserializeOwned>(s: &str) -> Result<Option<T>> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(s).map(Some).map_err(|e| {
+        anyhow!(
+            "invalid cursor (paste the previous response's nextCursor): {}",
+            e
+        )
+    })
+}
+
+pub fn parse_opt_usize(s: &str) -> Result<Option<usize>> {
+    Ok(parse_opt_u64(s)?.map(|n| n as usize))
 }
 
 pub fn parse_address(s: &str) -> Result<RpcAddress> {
@@ -518,6 +610,54 @@ mod tests {
         let m = find("get_virtual_chain_from_block_v2").unwrap();
         assert!(m.validate_args(&args(&[HASH])).is_ok());
         assert!(m.validate_args(&args(&[HASH, "low", "x"])).is_err());
+    }
+
+    #[test]
+    fn parses_the_v2_3_arguments() {
+        assert_eq!(parse_hashes(&format!("{HASH}, {HASH}")).unwrap().len(), 2);
+        assert!(parse_hashes("").is_err());
+        assert!(parse_hashes(&format!("{HASH},xyz")).is_err());
+        assert!(matches!(
+            parse_accepting_block(HASH).unwrap(),
+            RpcAcceptingBlock::Hash(_)
+        ));
+        assert_eq!(
+            parse_accepting_block("12_345").unwrap(),
+            RpcAcceptingBlock::DaaScore(12_345)
+        );
+        assert!(parse_accepting_block("abc").is_err());
+        assert!(parse_scripts("").unwrap().is_empty());
+        assert_eq!(parse_scripts(ADDR).unwrap().len(), 1);
+        assert!(parse_scripts("nope").is_err());
+        assert_eq!(parse_opt_usize("").unwrap(), None);
+        assert_eq!(parse_opt_usize("500").unwrap(), Some(500));
+    }
+
+    /// A cursor is pasted back as the JSON the previous response printed it as.
+    #[test]
+    fn a_cursor_round_trips_through_its_json() {
+        use kaspa_rpc_core::RpcGetUtxosByAddressesCursor;
+        let none: Option<RpcGetUtxosByAddressesCursor> = parse_cursor(" ").unwrap();
+        assert!(none.is_none());
+        let cursor =
+            RpcGetUtxosByAddressesCursor::new(Some(parse_address(ADDR).unwrap()), 42, None);
+        let text = serde_json::to_string_pretty(&cursor).unwrap();
+        let back: Option<RpcGetUtxosByAddressesCursor> = parse_cursor(&text).unwrap();
+        assert_eq!(back, Some(cursor));
+        assert!(parse_cursor::<RpcGetUtxosByAddressesCursor>("{").is_err());
+    }
+
+    #[test]
+    fn a_trailing_hash_list_takes_separate_words() {
+        let m = find("get_transactions_by_accepting_block").unwrap();
+        assert_eq!(
+            m.validate_args(&args(&["100", HASH, HASH])).unwrap(),
+            args(&["100", &format!("{HASH},{HASH}")])
+        );
+        assert!(m.validate_args(&args(&["100"])).is_err());
+        let m = find("get_utxos_by_covenant_ids").unwrap();
+        assert!(m.validate_args(&args(&[HASH])).is_ok());
+        assert!(m.validate_args(&args(&[HASH, "nope"])).is_err());
     }
 
     #[test]

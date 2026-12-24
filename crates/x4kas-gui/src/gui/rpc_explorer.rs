@@ -182,7 +182,7 @@ fn arg_form(ui: &mut Ui, app: &mut App, method: &'static RpcMethod) -> bool {
                         } else {
                             kind.hint().to_string()
                         };
-                        let multiline = matches!(kind, ParamKind::Addresses);
+                        let multiline = matches!(kind, ParamKind::Addresses | ParamKind::Hashes);
                         let edit = if multiline {
                             TextEdit::multiline(value).desired_rows(2)
                         } else {

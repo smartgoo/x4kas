@@ -24,7 +24,7 @@ Two binaries are provided to support different modes of interaction:
 - **Queries**: query builder and text language over transactions, blocks, payouts and addresses, with saved queries and alerts
 - **Watchlists**: named lists of addresses monitored in real time, with alert rules per list
 - **Wallet** (experimental, not for mainnet funds): HD wallets on rusty-kaspa's wallet SDK: several open at once, BIP44 accounts with their receive and change addresses, address scanning, a UTXO view with freezing, and sends with automatic or manual UTXO selection
-- **RPC console**: 36 read-only node RPC methods with a JSON viewer
+- **RPC console**: 39 read-only node RPC methods with a JSON viewer
 - **Export**: CSV/JSON for transactions, flows, blocks and query results
 - **CLI**: `x4kas-cli` for headless RPC, indexing, queries, address lookups, watching and wallets
 
@@ -81,7 +81,7 @@ By default the index prunes like a Kaspa node: it keeps what the node keeps. To 
 `x4kas-cli` runs headless (no display needed). Global options: `--url ws://host:17110` (default: public resolver), `--network mainnet|testnet-10|testnet-11`.
 
 ```bash
-# Node RPC (36 read-only methods)
+# Node RPC (39 read-only methods)
 x4kas-cli rpc get_block_dag_info
 
 # Build/update the local index from your node (until Ctrl+C)

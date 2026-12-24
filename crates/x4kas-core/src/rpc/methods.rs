@@ -217,7 +217,7 @@ pub const RPC_METHODS: &[RpcMethod] = &[
     ),
     method(
         "get_headers",
-        "Get headers from start_hash (not implemented by kaspad v2.1.0)",
+        "Get headers from start_hash (not implemented by kaspad v2.3.0)",
         &[
             req("start_hash", ParamKind::Hash),
             opt("limit", ParamKind::Number, "10"),
@@ -258,7 +258,7 @@ pub const RPC_METHODS: &[RpcMethod] = &[
     ),
     method(
         "get_subnetwork",
-        "Get subnetwork info (not implemented by kaspad v2.1.0)",
+        "Get subnetwork info (not implemented by kaspad v2.3.0)",
         &[req("subnetwork_id", ParamKind::Text)],
     ),
     method(

@@ -121,7 +121,7 @@ Paths below are relative to each crate's `src/`.
 
 - `eframe` / `egui_extras` 0.33. Upgrade them in lockstep; import egui as `eframe::egui`.
 - `fjall` 3 for the address index (pure Rust, so the CLI builds without a C++ toolchain). `kaspa-addresses` is a core dependency (address versions for the clustering guard, synthetic addresses in tests); `tempfile` is a dev-dependency (temporary stores).
-- Kaspa crates (`kaspa-rpc-core`, `kaspa-wrpc-client`) pinned to git rev `01b532e` (rusty-kaspa v2.1.0). Bump all of them together.
+- Kaspa crates (`kaspa-rpc-core`, `kaspa-wrpc-client`) pinned to git rev `2607c46` (rusty-kaspa v2.3.0; `workflow-log`/`workflow-core` 0.19 with it). Bump all of them together.
 - `reqwest` for CoinGecko.
 - `kaspa-wallet-core` (default features: it doesn't build natively without `wasm32-sdk`), `kaspa-wallet-keys`, `kaspa-bip32`, `kaspa-consensus-core` and `workflow-core` (the SDK's channel types) for wallets; `rpassword` in the CLI.
 - `tracing`, `tracing-subscriber` (`env-filter`, `json`), `tracing-appender` for logging; `log` and `workflow-log` (the version the Kaspa crates use) for the bridges.

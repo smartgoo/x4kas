@@ -16,6 +16,10 @@ Notable changes to x4kas. The format follows [Keep a Changelog](https://keepacha
 - Connection settings remembered per network, so switching networks restores each one's node.
 - The Wallet tab shows either the whole wallet (holdings, history, UTXOs and keys across accounts) or one account, picked in the sidebar; transfers between accounts from a picker, and amounts in the network's unit with thousands separators.
 
+### Changed
+
+- Built on rusty-kaspa v2.3.0.
+
 ### Fixed
 
 - Watchlist activity and query alerts, with their read marks, are kept across restarts and connection switches.

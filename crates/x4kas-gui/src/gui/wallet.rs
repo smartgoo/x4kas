@@ -42,6 +42,9 @@ use x4kas_core::wallet::{
 };
 use x4kas_core::watch::validate_address;
 
+/// The banner over the whole Wallet tab.
+const EXPERIMENTAL: &str = "⚠ EXPERIMENTAL: x4kas is experimental software and its wallet has not been audited. Do NOT use it for mainnet funds. Use testnet wallets only.";
+
 const SIDEBAR_WIDTH: f32 = 300.0;
 /// Why the public resolver is a privacy risk for a wallet.
 const RESOLVER_PRIVACY: &str = "Connected through the public resolver: a public node someone else \
@@ -820,6 +823,28 @@ impl WalletTab {
             self.send = SendForm::default();
             self.send_for = None;
         }
+        // Always on show, over the sidebar and the page, and never dismissable.
+        egui::TopBottomPanel::top("wallet_experimental")
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+                bottom: CARD_GAP as i8,
+                ..Default::default()
+            }))
+            .show_inside(ui, |ui| {
+                egui::Frame::NONE
+                    .stroke(egui::Stroke::new(1.0_f32, theme::ERROR))
+                    .corner_radius(4)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(EXPERIMENTAL).color(theme::ERROR).strong(),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                    });
+            });
         egui::SidePanel::left("wallet_sidebar")
             .resizable(true)
             .show_separator_line(false)

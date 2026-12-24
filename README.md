@@ -2,6 +2,9 @@
 
 A Bloomberg Terminal inspired all-in-one Kaspa desktop app. 
 
+> [!CAUTION]
+> **EXPERIMENTAL: do NOT use x4kas for mainnet funds.** x4kas is experimental software and its wallet has not been audited. Bugs could lose funds. Use the wallet on a testnet only.
+
 > [!WARNING]
 > **Beta:** x4kas is in beta. Expect bugs, inaccurate data, and changes. Please report issues.
 
@@ -20,7 +23,7 @@ Two binaries are provided to support different modes of interaction:
 - **Address index**: local index of the chain with balances, history, counterparties, ownership clustering and peel chains
 - **Queries**: query builder and text language over transactions, blocks, payouts and addresses, with saved queries and alerts
 - **Watchlists**: named lists of addresses monitored in real time, with alert rules per list
-- **Wallet**: HD wallets on rusty-kaspa's wallet SDK: several open at once, BIP44 accounts with their receive and change addresses, address scanning, a UTXO view with freezing, and sends with automatic or manual UTXO selection
+- **Wallet** (experimental, not for mainnet funds): HD wallets on rusty-kaspa's wallet SDK: several open at once, BIP44 accounts with their receive and change addresses, address scanning, a UTXO view with freezing, and sends with automatic or manual UTXO selection
 - **RPC console**: 36 read-only node RPC methods with a JSON viewer
 - **Export**: CSV/JSON for transactions, flows, blocks and query results
 - **CLI**: `x4kas-cli` for headless RPC, indexing, queries, address lookups, watching and wallets
@@ -129,6 +132,9 @@ x4kas-cli logs tail -f --level warn
 Index-reading commands (`address`, `query run`) need the index to be free: they can't run while the GUI (connected to a node) or `index run` holds it. Run `x4kas-cli <command> --help` for details.
 
 ## Wallets
+
+> [!CAUTION]
+> **EXPERIMENTAL: do NOT use the wallet for mainnet funds.** It has not been audited. Use it on a testnet only.
 
 Wallets are rusty-kaspa wallet SDK files (the format kaspa-ng and kaspa-cli use), encrypted with their password, under `~/.x4kas/wallets/`. To use a kaspa-ng or kaspa-cli wallet, import a copy of its file from `~/.kaspa/`. Several wallets can be open at once. Each follows the node x4kas is connected to (a URL or the public resolver), which needs a UTXO index (`--utxoindex`), on a connection of its own. Accounts are BIP44 (`m/44'/111111'/<account>'`, hardened to the account, then `/<chain>/<index>`), so their extended public key can be imported elsewhere as a watch-only account. Frozen UTXOs are kept beside the wallet file (`<wallet>.coins.toml`) and only x4kas respects them. A reset never deletes the wallets.
 
